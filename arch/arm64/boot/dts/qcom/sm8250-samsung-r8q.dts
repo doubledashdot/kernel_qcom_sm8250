@@ -43,6 +43,17 @@
 	reg = <0x0 0x80b00000 0x0 0x7900000>;
 };
 
+&scm {
+	qcom,appsbl-qseecom-support;
+};
+
+&soc {
+	qseecom@82400000 {
+		compatible = "qcom,qseecom";
+		reg = <0x0 0x82400000 0x0 0x3a00000>;
+	};
+};
+
 /* Split the 1 MiB region into console, pmsg and three crash records. */
 &ramoops_mem {
 	/delete-property/ ftrace-size;
