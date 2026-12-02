@@ -682,6 +682,29 @@ static const struct drm_panel_funcs s6e3fc3_panel_funcs = {
 	.get_modes = panel_r8q_get_modes,
 };
 
+static int s6e3fc3_set_hbm(struct s6e3fc3 *ctx, bool enable, u16 level)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	struct mipi_dsi_multi_context lock_ctx = { .dsi = ctx->dsi };
+
+	s6e3fc3_key_lvl2_on(&dsi_ctx);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x91, 0x63);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x63, enable ? 0x20 : 0x60);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x02, 0x03, 0x63);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x63, 0xf1, enable ? 0x00 : 0x07);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+					 enable ? 0xe0 : 0x20);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					 level >> 8, level & 0xff);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb5, 0x14);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x02, 0x03, 0x63);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x63, 0xf0, enable ? 0x07 : 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
+	s6e3fc3_key_lvl2_off(&lock_ctx);
+
+	return dsi_ctx.accum_err ?: lock_ctx.accum_err;
+}
+
 static int panel_r8q_set_hbm(struct s6e3fc3 *ctx, bool enable)
 {
 	u8 control = enable ? 0xe0 : 0x20;
@@ -689,6 +712,9 @@ static int panel_r8q_set_hbm(struct s6e3fc3 *ctx, bool enable)
 	int ret, err;
 
 	lockdep_assert_held(&ctx->bl_lock);
+
+	if (ctx->variant == R8Q_PANEL_S6E3FC3)
+		return s6e3fc3_set_hbm(ctx, enable, level);
 
 	ret = mipi_dsi_dcs_write(ctx->dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
 				 &control, sizeof(control));
