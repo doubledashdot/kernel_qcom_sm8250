@@ -48,6 +48,7 @@
  *		   of inband wake support (such as sdx24)
  * @no_m3: M3 not supported
  * @reset_on_remove: Set true for devices that require SoC during driver removal
+ * @no_msix: Disable MSI-X and use MSI
  */
 struct mhi_pci_dev_info {
 	const struct mhi_controller_config *config;
@@ -63,6 +64,7 @@ struct mhi_pci_dev_info {
 	bool sideband_wake;
 	bool no_m3;
 	bool reset_on_remove;
+	bool no_msix;
 };
 
 #define MHI_CHANNEL_CONFIG_UL(ch_num, ch_name, el_count, ev_ring) \
@@ -465,6 +467,7 @@ static const struct mhi_pci_dev_info mhi_r8q_sdx55_info = {
 	.dma_data_width = 32,
 	.mru_default = 32768,
 	.sideband_wake = false,
+	.no_msix = true,
 };
 
 static const struct mhi_pci_dev_info mhi_qcom_sdx35_info = {
@@ -1262,7 +1265,8 @@ static int mhi_pci_claim(struct mhi_controller *mhi_cntrl,
 }
 
 static int mhi_pci_get_irqs(struct mhi_controller *mhi_cntrl,
-			    const struct mhi_controller_config *mhi_cntrl_config)
+			    const struct mhi_controller_config *mhi_cntrl_config,
+			    unsigned int irq_flags)
 {
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
 	int nr_vectors, i;
@@ -1275,7 +1279,7 @@ static int mhi_pci_get_irqs(struct mhi_controller *mhi_cntrl,
 	mhi_cntrl->nr_irqs = 1 + mhi_cntrl_config->num_events;
 
 	nr_vectors = pci_alloc_irq_vectors(pdev, 1, roundup_pow_of_two(mhi_cntrl->nr_irqs),
-					   PCI_IRQ_MSIX | PCI_IRQ_MSI);
+					   irq_flags);
 	if (nr_vectors < 0) {
 		dev_err(&pdev->dev, "Error allocating MSI vectors %d\n",
 			nr_vectors);
@@ -1498,7 +1502,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (err)
 		return err;
 
-	err = mhi_pci_get_irqs(mhi_cntrl, mhi_cntrl_config);
+	err = mhi_pci_get_irqs(mhi_cntrl, mhi_cntrl_config,
+			       info->no_msix ? PCI_IRQ_MSI : PCI_IRQ_MSIX | PCI_IRQ_MSI);
 	if (err)
 		return err;
 
