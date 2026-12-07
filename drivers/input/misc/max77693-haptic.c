@@ -86,15 +86,26 @@ static int max77693_haptic_set_duty_cycle(struct max77693_haptic *haptic)
 
 static int max77843_haptic_bias(struct max77693_haptic *haptic, bool on)
 {
+	unsigned int reg, mask, shift;
 	int error;
 
-	if (haptic->dev_type != TYPE_MAX77843)
+	switch (haptic->dev_type) {
+	case TYPE_MAX77705:
+		reg = MAX77705_PMIC_REG_MAINCTRL1;
+		mask = MAX77705_MAINCTRL1_BIASEN_MASK;
+		shift = MAX77705_MAINCTRL1_BIASEN_SHIFT;
+		break;
+	case TYPE_MAX77843:
+		reg = MAX77843_SYS_REG_MAINCTRL1;
+		mask = MAX77843_MAINCTRL1_BIASEN_MASK;
+		shift = MAINCTRL1_BIASEN_SHIFT;
+		break;
+	default:
 		return 0;
+	}
 
-	error = regmap_update_bits(haptic->regmap_haptic,
-				   MAX77843_SYS_REG_MAINCTRL1,
-				   MAX77843_MAINCTRL1_BIASEN_MASK,
-				   on << MAINCTRL1_BIASEN_SHIFT);
+	error = regmap_update_bits(haptic->regmap_haptic, reg, mask,
+				   on << shift);
 	if (error) {
 		dev_err(haptic->dev, "failed to %s bias: %d\n",
 			str_enable_disable(on), error);
