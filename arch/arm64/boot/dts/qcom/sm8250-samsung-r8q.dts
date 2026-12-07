@@ -117,6 +117,14 @@
 		constant-charge-voltage-max-microvolt = <4350000>;
 		constant-charge-current-max-microamp = <1500000>;
 	};
+
+	vib_pwm: pwm {
+		compatible = "clk-pwm";
+		#pwm-cells = <2>;
+		clocks = <&gcc GCC_GP2_CLK>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&vib_pwm_default>;
+	};
 };
 
 /* QCE/BAM is TZ-managed on Samsung SM8250; keeping it disabled allows
@@ -221,6 +229,12 @@
 		#interrupt-cells = <1>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&max77705_int_default>;
+
+		haptic {
+			compatible = "maxim,max77705-haptic";
+			haptic-supply = <&vreg_l10c_3p2>;
+			pwms = <&vib_pwm 0 38057>;
+		};
 	};
 
 	max77705_charger: charger@69 {
@@ -260,6 +274,13 @@
 	ts_int_default: ts-int-default-state {
 		pins = "gpio15";
 		function = "gpio";
+		bias-disable;
+	};
+
+	vib_pwm_default: vib-pwm-default-state {
+		pins = "gpio137";
+		function = "gcc_gp2";
+		drive-strength = <16>;
 		bias-disable;
 	};
 
