@@ -856,7 +856,8 @@ static int s5k3l6_probe(struct i2c_client *client)
 				     "failed to get MCLK\n");
 
 	freq = clk_get_rate(s5k3l6->clk);
-	if (freq != S5K3L6_MCLK_FREQ_19P2MHZ)
+	if (freq < S5K3L6_MCLK_FREQ_19P2MHZ - 100000 ||
+	    freq > S5K3L6_MCLK_FREQ_19P2MHZ + 100000)
 		return dev_err_probe(s5k3l6->dev, -EINVAL,
 				     "unsupported MCLK rate: %lu\n", freq);
 
