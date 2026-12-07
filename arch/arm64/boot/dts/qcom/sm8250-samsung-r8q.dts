@@ -793,10 +793,21 @@
 
 &tlmm {
 	ap2mdm_default: ap2mdm-default-state {
-		pins = "gpio56", "gpio57";
-		function = "gpio";
-		drive-strength = <16>;
-		bias-disable;
+		status-pins {
+			pins = "gpio56";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-disable;
+			output-high;
+		};
+
+		errfatal-pins {
+			pins = "gpio57";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-disable;
+			output-low;
+		};
 	};
 
 	mdm2ap_default: mdm2ap-default-state {
@@ -804,6 +815,7 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-disable;
+		input-enable;
 	};
 
 	/* Drive strengths are the stock "on" states (12 / 8 / 8 mA). */
