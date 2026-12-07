@@ -5189,6 +5189,41 @@ static void camss_unregister_entities(struct camss *camss)
 		msm_vfe_unregister_entities(&camss->vfe[i]);
 }
 
+static int camss_link_subdev(struct camss *camss, struct v4l2_subdev *sd)
+{
+	struct csiphy_device *csiphy = sd->host_priv;
+	struct media_entity *input, *sensor;
+	unsigned int i;
+	int ret;
+
+	if (!csiphy)
+		return 0;
+
+	input = &csiphy->subdev.entity;
+	sensor = &sd->entity;
+
+	for (i = 0; i < sensor->num_pads; i++) {
+		if (sensor->pads[i].flags & MEDIA_PAD_FL_SOURCE)
+			break;
+	}
+	if (i == sensor->num_pads) {
+		dev_err(camss->dev, "No source pad in external entity\n");
+		return -EINVAL;
+	}
+
+	if (media_entity_find_link(&sensor->pads[i],
+				   &input->pads[MSM_CSIPHY_PAD_SINK]))
+		return 0;
+
+	ret = media_create_pad_link(sensor, i, input,
+				    MSM_CSIPHY_PAD_SINK,
+				    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
+	if (ret < 0)
+		camss_link_err(camss, sensor->name, input->name, ret);
+
+	return ret;
+}
+
 static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
 				       struct v4l2_subdev *subdev,
 				       struct v4l2_async_connection *asd)
@@ -5198,11 +5233,16 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
 		container_of(asd, struct camss_async_subdev, asd);
 	u8 id = csd->interface.csiphy_id;
 	struct csiphy_device *csiphy = &camss->csiphy[id];
+	int ret;
 
 	csiphy->cfg.csi2 = &csd->interface.csi2;
 	subdev->host_priv = csiphy;
 
-	return 0;
+	ret = camss_link_subdev(camss, subdev);
+	if (ret < 0)
+		return ret;
+
+	return v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
 }
 
 static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
@@ -5210,36 +5250,12 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
 	struct camss *camss = container_of(async, struct camss, notifier);
 	struct v4l2_device *v4l2_dev = &camss->v4l2_dev;
 	struct v4l2_subdev *sd;
+	int ret;
 
 	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
-		struct csiphy_device *csiphy = sd->host_priv;
-		struct media_entity *input, *sensor;
-		unsigned int i;
-		int ret;
-
-		if (!csiphy)
-			continue;
-
-		input = &csiphy->subdev.entity;
-		sensor = &sd->entity;
-
-		for (i = 0; i < sensor->num_pads; i++) {
-			if (sensor->pads[i].flags & MEDIA_PAD_FL_SOURCE)
-				break;
-		}
-		if (i == sensor->num_pads) {
-			dev_err(camss->dev,
-				"No source pad in external entity\n");
-			return -EINVAL;
-		}
-
-		ret = media_create_pad_link(sensor, i, input,
-					    MSM_CSIPHY_PAD_SINK,
-					    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
-		if (ret < 0) {
-			camss_link_err(camss, sensor->name, input->name, ret);
+		ret = camss_link_subdev(camss, sd);
+		if (ret < 0)
 			return ret;
-		}
 	}
 
 	return v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
