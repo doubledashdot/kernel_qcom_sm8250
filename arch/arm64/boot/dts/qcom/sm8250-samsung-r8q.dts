@@ -309,6 +309,13 @@
 };
 
 &pm8150l_gpios {
+	ap2mdm_errfatal2_default: ap2mdm-errfatal2-default-state {
+		pins = "gpio7";
+		function = "normal";
+		bias-disable;
+		output-low;
+	};
+
 	max77705_int_default: max77705-int-default-state {
 		pins = "gpio11";
 		function = "normal";
@@ -334,6 +341,17 @@
 };
 
 &pcie0_phy {
+	vdda-phy-supply = <&vreg_l5a_0p88>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+	status = "okay";
+};
+
+&pcie2 {
+	pinctrl-0 = <&pcie2_default_state &mdm2ap_default &ap2mdm_default &ap2mdm_errfatal2_default>;
+	status = "okay";
+};
+
+&pcie2_phy {
 	vdda-phy-supply = <&vreg_l5a_0p88>;
 	vdda-pll-supply = <&vreg_l9a_1p2>;
 	status = "okay";
@@ -774,6 +792,20 @@
 };
 
 &tlmm {
+	ap2mdm_default: ap2mdm-default-state {
+		pins = "gpio56", "gpio57";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	mdm2ap_default: mdm2ap-default-state {
+		pins = "gpio1", "gpio3";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
 	/* Drive strengths are the stock "on" states (12 / 8 / 8 mA). */
 	sdc2_default_state: sdc2-default-state {
 		clk-pins {
