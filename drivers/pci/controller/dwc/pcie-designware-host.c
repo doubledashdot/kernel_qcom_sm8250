@@ -14,6 +14,7 @@
 #include <linux/irqchip/irq-msi-lib.h>
 #include <linux/irqdomain.h>
 #include <linux/msi.h>
+#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_pci.h>
 #include <linux/pci.h>
@@ -264,6 +265,15 @@ void dw_pcie_msi_init(struct dw_pcie_rp *pp)
 	/* Program the msi_data */
 	dw_pcie_writel_dbi(pci, PCIE_MSI_ADDR_LO, lower_32_bits(msi_target));
 	dw_pcie_writel_dbi(pci, PCIE_MSI_ADDR_HI, upper_32_bits(msi_target));
+
+	if (of_machine_is_compatible("samsung,r8q"))
+		dev_info(pci->dev,
+			 "MSI init: target=%#llx lo=%#x hi=%#x en=%#x mask=%#x\n",
+			 msi_target,
+			 dw_pcie_readl_dbi(pci, PCIE_MSI_ADDR_LO),
+			 dw_pcie_readl_dbi(pci, PCIE_MSI_ADDR_HI),
+			 dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_ENABLE),
+			 dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_MASK));
 }
 EXPORT_SYMBOL_GPL(dw_pcie_msi_init);
 
@@ -367,7 +377,9 @@ int dw_pcie_msi_host_init(struct dw_pcie_rp *pp)
 	 * address if it's a 32-bit address. Otherwise, try 32-bit and 64-bit
 	 * coherent memory allocation one by one.
 	 */
-	if (!(pp->cfg0_base & GENMASK_ULL(63, 32))) {
+	if (!(pp->cfg0_base & GENMASK_ULL(63, 32)) &&
+	    !(of_machine_is_compatible("samsung,r8q") &&
+	      pp->cfg0_base == 0x64100000)) {
 		pp->msi_data = pp->cfg0_base;
 		return 0;
 	}
