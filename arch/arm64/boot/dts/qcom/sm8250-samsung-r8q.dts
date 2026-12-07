@@ -8,6 +8,10 @@
 	model = "Samsung Galaxy S20 FE";
 	compatible = "samsung,r8q", "qcom,sm8250";
 	chassis-type = "handset";
+
+	aliases {
+		serial0 = &uart6;
+	};
 };
 
 /*
