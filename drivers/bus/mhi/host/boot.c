@@ -481,6 +481,7 @@ void mhi_fw_load_handler(struct mhi_controller *mhi_cntrl)
 	const u8 *fw_data;
 	size_t size, fw_sz;
 	int ret;
+	unsigned int retry;
 
 	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
 		dev_err(dev, "Device MHI is not in valid state\n");
@@ -521,7 +522,12 @@ void mhi_fw_load_handler(struct mhi_controller *mhi_cntrl)
 		goto error_fw_load;
 	}
 
-	ret = request_firmware(&firmware, fw_name, dev);
+	for (retry = 0; retry < 50; retry++) {
+		ret = firmware_request_nowarn(&firmware, fw_name, dev);
+		if (ret != -ENOENT || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))
+			break;
+		msleep(100);
+	}
 	if (ret) {
 		dev_err(dev, "Error loading firmware: %d\n", ret);
 		goto error_fw_load;
