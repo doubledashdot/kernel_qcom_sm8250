@@ -225,7 +225,7 @@ static struct page **get_pages(struct drm_gem_object *obj)
 		/* For non-cached buffers, ensure the new pages are clean
 		 * because display controller, GPU, etc. are not coherent:
 		 */
-		if (msm_obj->flags & MSM_BO_WC)
+		if (msm_obj->flags & (MSM_BO_WC | MSM_BO_CACHED))
 			sync_for_device(msm_obj);
 
 		update_lru(obj);
@@ -251,7 +251,7 @@ static void put_pages(struct drm_gem_object *obj)
 			 * pages are clean because display controller,
 			 * GPU, etc. are not coherent:
 			 */
-			if (msm_obj->flags & MSM_BO_WC)
+			if (msm_obj->flags & (MSM_BO_WC | MSM_BO_CACHED))
 				sync_for_cpu(msm_obj);
 
 			sg_free_table(msm_obj->sgt);
@@ -945,14 +945,32 @@ int msm_gem_cpu_prep(struct drm_gem_object *obj, uint32_t op, ktime_t *timeout)
 	else if (ret < 0)
 		return ret;
 
-	/* TODO cache maintenance */
-
+	msm_gem_sync_cached(obj, true);
 	return 0;
+}
+
+void msm_gem_sync_cached(struct drm_gem_object *obj, bool for_cpu)
+{
+	struct msm_gem_object *msm_obj = to_msm_bo(obj);
+
+	if (obj->import_attach || !(msm_obj->flags & MSM_BO_CACHED))
+		return;
+
+	msm_gem_lock(obj);
+	if (msm_obj->sgt) {
+		if (for_cpu)
+			dma_sync_sgtable_for_cpu(obj->dev->dev, msm_obj->sgt,
+						 DMA_BIDIRECTIONAL);
+		else
+			dma_sync_sgtable_for_device(obj->dev->dev, msm_obj->sgt,
+						    DMA_BIDIRECTIONAL);
+	}
+	msm_gem_unlock(obj);
 }
 
 int msm_gem_cpu_fini(struct drm_gem_object *obj)
 {
-	/* TODO cache maintenance */
+	msm_gem_sync_cached(obj, false);
 	return 0;
 }
 

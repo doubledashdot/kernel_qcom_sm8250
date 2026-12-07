@@ -51,12 +51,28 @@ static void msm_gem_dmabuf_release(struct dma_buf *dma_buf)
 	drm_gem_dmabuf_release(dma_buf);
 }
 
+static int msm_gem_dmabuf_begin_cpu_access(struct dma_buf *dma_buf,
+					   enum dma_data_direction dir)
+{
+	msm_gem_sync_cached(dma_buf->priv, true);
+	return 0;
+}
+
+static int msm_gem_dmabuf_end_cpu_access(struct dma_buf *dma_buf,
+					 enum dma_data_direction dir)
+{
+	msm_gem_sync_cached(dma_buf->priv, false);
+	return 0;
+}
+
 static const struct dma_buf_ops msm_gem_prime_dmabuf_ops =  {
 	.attach = drm_gem_map_attach,
 	.detach = drm_gem_map_detach,
 	.map_dma_buf = drm_gem_map_dma_buf,
 	.unmap_dma_buf = drm_gem_unmap_dma_buf,
 	.release = msm_gem_dmabuf_release,
+	.begin_cpu_access = msm_gem_dmabuf_begin_cpu_access,
+	.end_cpu_access = msm_gem_dmabuf_end_cpu_access,
 	.mmap = drm_gem_dmabuf_mmap,
 	.vmap = drm_gem_dmabuf_vmap,
 	.vunmap = drm_gem_dmabuf_vunmap,
