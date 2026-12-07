@@ -10,6 +10,15 @@
 	chassis-type = "handset";
 };
 
+/*
+ * r8q TrustZone TZapp + pre-Linux firmware reserved region extends to
+ * 0x89200000 (closing the 0x88400000..0x89200000 gap below slpi_mem so
+ * 0x80000000..0x90a00000 is contiguously reserved).
+ */
+&removed_mem {
+	reg = <0x0 0x80b00000 0x0 0x8700000>;
+};
+
 &adsp {
 	firmware-name = "qcom/sm8250/Samsung/r8q/adsp.mbn";
 	status = "okay";

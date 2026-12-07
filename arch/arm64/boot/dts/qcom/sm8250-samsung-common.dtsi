@@ -71,8 +71,33 @@
 	};
 
 	reserved-memory {
+		xbl_uefi_log_mem: memory@80880000 {
+			reg = <0x0 0x80880000 0x0 0x80000>;
+			no-map;
+		};
+
+		pil_gap_mem: memory@9031c000 {
+			reg = <0x0 0x9031c000 0x0 0xe4000>;
+			no-map;
+		};
+
 		cont_splash_mem: memory@9c000000 {
 			reg = <0x0 0x9c000000 0x0 0x2300000>;
+			no-map;
+		};
+
+		dfps_data_mem: memory@9e300000 {
+			reg = <0x0 0x9e300000 0x0 0x100000>;
+			no-map;
+		};
+
+		sec_debug_mem: memory@9f000000 {
+			reg = <0x0 0x9f000000 0x0 0x800000>;
+			no-map;
+		};
+
+		ss_plog_mem: memory@9f800000 {
+			reg = <0x0 0x9f800000 0x0 0x200000>;
 			no-map;
 		};
 
@@ -105,56 +130,94 @@
 			flags = <1>;
 			no-map;
 		};
+
+		kaslr_mem: memory@a0001000 {
+			reg = <0x0 0xa0001000 0x0 0x1000>;
+			no-map;
+		};
+
+		tima_mem: memory@b0100000 {
+			reg = <0x0 0xb0100000 0x0 0x100000>;
+			no-map;
+		};
+
+		uh_heap_mem: memory@b0400000 {
+			reg = <0x0 0xb0400000 0x0 0x1400000>;
+			no-map;
+		};
 	};
 };
 
 /*
- * r8q: Samsung's signed ADSP image does not fit mainline's carveout.
- *
- * sm8250.dtsi sizes adsp_mem at 0x1d00000 (29.00 MiB), which is EXACTLY the span of the
- * generic linux-firmware sm8250 adsp.mbn. Samsung's own signed image carries a lot more
- * codecs (ALAC/APE/FLAC/LDAC/WMA/AudioSphere -- see the stock `dsp` partition) and spans
- * 44.00 MiB of PT_LOAD segments (0x89500000-0x8c100000, all relocatable, bit 27 set):
- *
- *   linux-firmware generic  19 segs  0x89500000-0x8b200000 = 29.00 MiB
- *   Samsung r8q             20 segs  0x89500000-0x8c100000 = 44.00 MiB
- *
- * With only 29 MiB, qcom_mdt_load bails out per-segment with "segment outside memory range"
- * (offset + p_memsz > mem_size) and the ADSP never boots -- which means no q6afe/q6asm/
- * q6routing, i.e. no audio at all.
- *
- * We give the ADSP the SLPI slot as well, since we do not use the sensor DSP.
- *
- * IMPORTANT -- the region may NOT start at 0x88c00000, even though that is where slpi_mem
- * begins and it looks like the obvious place. Something in the pre-Linux environment (almost
- * certainly Mu-Silicium's EFI memory map) claims physical memory up to 0x891fffff, and that
- * claim does NOT track our device tree:
- *
- *   /proc/iomem:  86e00000-891fffff : reserved
- *
- * Anything requesting a region that starts inside it gets
- * "-EBUSY: can't request region for resource" out of devm_ioremap_wc and the driver never
- * even reaches the firmware. That is why upstream's slpi_mem at 0x88c00000 always failed
- * this way, while adsp_mem at 0x8a100000 got all the way to the firmware size check -- it
- * sits above the claim. So the region must start at or above 0x89200000.
- *
- * 0x89200000..0x8be00000 is exactly 0x2c00000 = 44.00 MiB, which is exactly the span the
- * Samsung image needs. mdt_loader's per-segment test is
- * "offset + p_memsz > mem_size", so an exact fit passes. spss_mem and cdsp_secure_heap are
- * deliberately left where upstream puts them rather than shuffled for headroom -- they are
- * TZ-facing regions and not worth disturbing for one spare megabyte.
- *
- *   cdsp_mem  0x87800000 + 0x1400000 -> 0x88c00000   (unchanged)
- *   slpi_mem  0x88c00000 +  0x600000 -> 0x89200000   (parked in the claimed zone, &slpi off)
- *   adsp_mem  0x89200000 + 0x2c00000 -> 0x8be00000   (was 0x8a100000 + 0x1d00000)
- *   spss_mem  0x8be00000 +  0x100000 -> 0x8bf00000   (unchanged)
+ * Samsung SM8250 (kona) firmware uses a different reserved-memory layout from
+ * generic upstream sm8250.dtsi:
+ *   - xbl_aop_mem starts at 0x80603000 (reserved from 0x80600000..0x80860000).
+ *   - removed_mem (TZ/XPU-protected) spans 0x80b00000..0x86e00000 on common
+ *     kona boards (and up to 0x88400000 on r8q, overridden in r8q.dts).
+ *   - Leaving gaps inside removed_mem / xbl / tima exposed as System RAM causes
+ *     any CPU that allocates and touches (or runs DC IVAC on) those pages to
+ *     hard-wedge in hardware/EL3 without answering even GICv3 Pseudo-NMIs.
+ *   - All PIL regions live at 0x89200000..0x90a00000 (matching downstream
+ *     kona.dtsi), where adsp_mem naturally gets its full 44 MiB (0x2c00000).
  */
-&adsp_mem {
-	reg = <0x0 0x89200000 0x0 0x2c00000>;
+&xbl_aop_mem {
+	reg = <0x0 0x80600000 0x0 0x260000>;
+};
+
+&removed_mem {
+	reg = <0x0 0x80b00000 0x0 0x6300000>;
 };
 
 &slpi_mem {
-	reg = <0x0 0x88c00000 0x0 0x600000>;
+	reg = <0x0 0x89200000 0x0 0x1500000>;
+};
+
+&adsp_mem {
+	reg = <0x0 0x8a700000 0x0 0x2c00000>;
+};
+
+&spss_mem {
+	reg = <0x0 0x8d300000 0x0 0x100000>;
+};
+
+&npu_mem {
+	reg = <0x0 0x8d400000 0x0 0x500000>;
+};
+
+&video_mem {
+	reg = <0x0 0x8d900000 0x0 0x500000>;
+};
+
+&cvp_mem {
+	reg = <0x0 0x8de00000 0x0 0x500000>;
+};
+
+&cdsp_mem {
+	reg = <0x0 0x8e300000 0x0 0x1a00000>;
+};
+
+&camera_mem {
+	reg = <0x0 0x8fd00000 0x0 0x500000>;
+};
+
+&wlan_mem {
+	reg = <0x0 0x90200000 0x0 0x100000>;
+};
+
+&ipa_fw_mem {
+	reg = <0x0 0x90300000 0x0 0x10000>;
+};
+
+&ipa_gsi_mem {
+	reg = <0x0 0x90310000 0x0 0xa000>;
+};
+
+&gpu_mem {
+	reg = <0x0 0x9031a000 0x0 0x2000>;
+};
+
+&cdsp_secure_heap {
+	reg = <0x0 0x90400000 0x0 0x600000>;
 };
 
 / {
