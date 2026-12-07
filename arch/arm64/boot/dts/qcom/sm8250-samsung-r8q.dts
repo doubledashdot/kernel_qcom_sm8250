@@ -490,6 +490,14 @@
 				remote-endpoint = <&hi847_ep>;
 			};
 		};
+
+		port@3 {
+			csiphy3_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx616_ep>;
+			};
+		};
 	};
 };
 
@@ -614,6 +622,38 @@
 	status = "okay";
 };
 
+&cci0_i2c1 {
+	camera@1a {
+		compatible = "sony,imx616";
+		reg = <0x1a>;
+
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 30 GPIO_ACTIVE_LOW>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
+		vddio-supply = <&vreg_l7c_1p8>;
+		avdd-supply = <&vreg_cam_front>;
+		dvdd-supply = <&vreg_l3c_1p056>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_front_default>;
+
+		orientation = <0>;
+		rotation = <90>;
+
+		port {
+			imx616_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <1028000000 1108000000>;
+				remote-endpoint = <&csiphy3_ep>;
+			};
+		};
+	};
+};
+
 /*
  * cci1 carries the autofocus actuators and the calibration EEPROMs
  * (stock fragment@182). The rear telephoto's VCM is qcom,actuator2 at
@@ -726,6 +766,7 @@
 	};
 
 	cam_probe_front: cam-probe-front {
+		status = "disabled";
 		compatible = "r8q,cam-probe";
 		i2c-bus = <&cci0_i2c1>;
 		r8q,addresses = <0x10 0x1a 0x2d 0x20 0x21 0x34 0x36>;
