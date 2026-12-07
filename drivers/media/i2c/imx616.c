@@ -1844,7 +1844,8 @@ static int imx616_probe(struct i2c_client *client)
 				     "failed to get MCLK\n");
 
 	freq = clk_get_rate(imx616->clk);
-	if (freq != IMX616_MCLK_FREQ_24MHZ)
+	if (freq < IMX616_MCLK_FREQ_24MHZ - 100000 ||
+	    freq > IMX616_MCLK_FREQ_24MHZ + 100000)
 		return dev_err_probe(imx616->dev, -EINVAL,
 				     "unsupported MCLK rate: %lu\n", freq);
 
