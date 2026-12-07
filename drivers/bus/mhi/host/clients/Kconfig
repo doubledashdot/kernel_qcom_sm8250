@@ -15,3 +15,13 @@ config MHI_BUS_LOOPBACK
 
 	  To compile this driver as a module, choose M here. The module
 	  will be called mhi_loopback.
+
+config MHI_BUS_UCI
+	tristate "MHI UCI client driver"
+	depends on MHI_BUS
+	help
+	  MHI Userspace Client Interface driver exposing MHI channels such as
+	  SAHARA and EFS as character device nodes under /dev.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called mhi_uci.
