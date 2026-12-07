@@ -475,6 +475,14 @@
 	vdda-pll-supply = <&vreg_l9a_1p2>;
 
 	ports {
+		port@1 {
+			csiphy1_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&s5k3l6_ep>;
+			};
+		};
+
 		port@2 {
 			csiphy2_ep: endpoint {
 				clock-lanes = <7>;
@@ -621,6 +629,36 @@
 &i2c2 {
 	clock-frequency = <400000>;
 	status = "okay";
+
+	camera@2d {
+		compatible = "samsung,s5k3l6";
+		reg = <0x2d>;
+
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 125 GPIO_ACTIVE_LOW>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
+		vddio-supply = <&vreg_l7c_1p8>;
+		avdd-supply = <&vreg_cam_uw>;
+		dvdd-supply = <&vreg_cam_uw>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_uw_default>;
+
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			s5k3l6_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <569600000>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
 };
 
 / {
@@ -647,6 +685,7 @@
 	};
 
 	cam_probe_uw: cam-probe-uw {
+		status = "disabled";
 		compatible = "r8q,cam-probe";
 		i2c-bus = <&i2c2>;
 		/* 0x2d is what the stock slave-addr 0x5a shifts down to. */
