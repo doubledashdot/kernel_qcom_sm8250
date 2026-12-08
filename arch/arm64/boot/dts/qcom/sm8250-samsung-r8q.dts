@@ -367,7 +367,14 @@
 	status = "okay";
 };
 
+&intc {
+	msi-controller;
+	mbi-alias = <0x0 0x17a10000>;
+	mbi-ranges = <864 32>;
+};
+
 &pcie2 {
+	msi-map = <0x0 &intc 0x0 0x1000>;
 	pinctrl-0 = <&pcie2_default_state &mdm2ap_default &ap2mdm_default &ap2mdm_errfatal2_default>;
 	status = "okay";
 };
