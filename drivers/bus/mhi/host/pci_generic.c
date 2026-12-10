@@ -468,6 +468,7 @@ static const struct mhi_pci_dev_info mhi_r8q_sdx55_info = {
 	.mru_default = 32768,
 	.sideband_wake = false,
 	.no_msix = true,
+	.no_m3 = true,
 };
 
 static const struct mhi_pci_dev_info mhi_qcom_sdx35_info = {
@@ -1443,8 +1444,18 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	unsigned int dma_data_width;
 	int err;
 
-	if (info == &mhi_foxconn_sdx55_info && of_machine_is_compatible("samsung,r8q"))
+	if (info == &mhi_foxconn_sdx55_info && of_machine_is_compatible("samsung,r8q")) {
 		info = &mhi_r8q_sdx55_info;
+		/*
+		 * Mainline pcie2 has no sideband wake / esoc power sequencer
+		 * for external SDX55M; D3/M3/ASPM L1 transitions drop the
+		 * link and trigger fatal AER / SoC reset during recovery.
+		 */
+		pci_d3cold_disable(pdev);
+		pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S |
+					     PCIE_LINK_STATE_L1 |
+					     PCIE_LINK_STATE_CLKPM);
+	}
 
 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
 
