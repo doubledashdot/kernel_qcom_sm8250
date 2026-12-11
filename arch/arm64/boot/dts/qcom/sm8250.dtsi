@@ -982,18 +982,6 @@
 			#mbox-cells = <2>;
 		};
 
-		qfprom: efuse@784000 {
-			compatible = "qcom,sm8250-qfprom", "qcom,qfprom";
-			reg = <0 0x00784000 0 0x8ff>;
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			gpu_speed_bin: gpu-speed-bin@19b {
-				reg = <0x19b 0x1>;
-				bits = <5 3>;
-			};
-		};
-
 		rng: rng@793000 {
 			compatible = "qcom,prng-ee";
 			reg = <0 0x00793000 0 0x1000>;
@@ -2946,8 +2934,6 @@
 
 			qcom,gmu = <&gmu>;
 
-			nvmem-cells = <&gpu_speed_bin>;
-			nvmem-cell-names = "speed_bin";
 			#cooling-cells = <2>;
 
 			status = "disabled";
@@ -2956,49 +2942,48 @@
 				memory-region = <&gpu_mem>;
 			};
 
+			/* note: downstream checks gpu binning for 670 Mhz */
 			gpu_opp_table: opp-table {
 				compatible = "operating-points-v2";
 
-				opp-670000000 {
-					opp-hz = /bits/ 64 <670000000>;
-					opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
-					opp-supported-hw = <0xa>;
+				opp-680000000 {
+					opp-hz = /bits/ 64 <680000000>;
+					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L2_0>;
 				};
 
-				opp-587000000 {
-					opp-hz = /bits/ 64 <587000000>;
-					opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
-					opp-supported-hw = <0xb>;
-				};
-
-				opp-525000000 {
-					opp-hz = /bits/ 64 <525000000>;
+				opp-615000000 {
+					opp-hz = /bits/ 64 <615000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L2>;
-					opp-supported-hw = <0xf>;
 				};
 
-				opp-490000000 {
-					opp-hz = /bits/ 64 <490000000>;
+				opp-550000000 {
+					opp-hz = /bits/ 64 <550000000>;
 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
-					opp-supported-hw = <0xf>;
 				};
 
-				opp-441600000 {
-					opp-hz = /bits/ 64 <441600000>;
-					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
-					opp-supported-hw = <0xf>;
+				opp-475000000 {
+					opp-hz = /bits/ 64 <475000000>;
+					opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_L1>;
 				};
 
-				opp-400000000 {
-					opp-hz = /bits/ 64 <400000000>;
-					opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
-					opp-supported-hw = <0xf>;
+				opp-401000000 {
+					opp-hz = /bits/ 64 <401000000>;
+					opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
 				};
 
-				opp-305000000 {
-					opp-hz = /bits/ 64 <305000000>;
-					opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
-					opp-supported-hw = <0xf>;
+				opp-348000000 {
+					opp-hz = /bits/ 64 <348000000>;
+					opp-level = <RPMH_REGULATOR_LEVEL_RETENTION>;
+				};
+
+				opp-295000000 {
+					opp-hz = /bits/ 64 <295000000>;
+					opp-level = <RPMH_REGULATOR_LEVEL_RETENTION>;
+				};
+
+				opp-220000000 {
+					opp-hz = /bits/ 64 <220000000>;
+					opp-level = <RPMH_REGULATOR_LEVEL_RETENTION>;
 				};
 			};
 		};
