@@ -23,8 +23,12 @@
 #endif
 
 #include <linux/moduleparam.h>
+/* 0 = off, 1 = siempre turbo, 2 = auto (turbo solo si se pide >= turbo_min) */
 static uint cam_csid_force_turbo;
 module_param(cam_csid_force_turbo, uint, 0644);
+/* Hz; 0 = nivel svs_l1 del DT (576 MHz en kona) */
+static ulong cam_csid_turbo_min;
+module_param(cam_csid_turbo_min, ulong, 0644);
 
 /* Timeout value in msec */
 #define IFE_CSID_TIMEOUT                               1000
@@ -4089,13 +4093,16 @@ static int cam_ife_csid_set_csid_clock(
 	csid_hw->clk_rate = clk_update->clk_rate;
 	if (cam_csid_force_turbo) {
 		struct cam_hw_soc_info *si = &csid_hw->hw_info->soc_info;
-		if (si->clk_rate[CAM_TURBO_VOTE][si->src_clk_idx] >
-			csid_hw->clk_rate)
-			csid_hw->clk_rate =
-				si->clk_rate[CAM_TURBO_VOTE][si->src_clk_idx];
+		uint64_t turbo = si->clk_rate[CAM_TURBO_VOTE][si->src_clk_idx];
+		uint64_t min = cam_csid_turbo_min ? cam_csid_turbo_min :
+			si->clk_rate[CAM_SVSL1_VOTE][si->src_clk_idx];
+		bool boost = (cam_csid_force_turbo == 1) ||
+			(min && csid_hw->clk_rate >= min);
+		if (boost && turbo > csid_hw->clk_rate)
+			csid_hw->clk_rate = turbo;
 	}
-	CAM_INFO(CAM_ISP, "CSID clock rate %llu force=%u", csid_hw->clk_rate,
-		cam_csid_force_turbo);
+	CAM_INFO(CAM_ISP, "CSID clock rate %llu (pedido %llu) force=%u",
+		csid_hw->clk_rate, clk_update->clk_rate, cam_csid_force_turbo);
 
 	return 0;
 }
