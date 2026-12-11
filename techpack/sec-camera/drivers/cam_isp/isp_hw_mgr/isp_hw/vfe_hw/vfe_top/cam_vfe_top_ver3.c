@@ -85,6 +85,10 @@ module_param(cam_ife_force_turbo, uint, 0644);
 /* Hz; 0 = nivel svs_l1 del DT (576 MHz en kona) */
 static ulong cam_ife_turbo_min;
 module_param(cam_ife_turbo_min, ulong, 0644);
+/* Modo 2: reloj minimo del IFE en Hz (0 = sin piso). kona: 350/475/576/720 MHz */
+static ulong cam_ife_floor = 475000000;
+module_param(cam_ife_floor, ulong, 0644);
+extern atomic_t cam_isp_ovf_boost;
 
 static int cam_vfe_top_ver3_set_hw_clk_rate(
 	struct cam_vfe_top_ver3_priv *top_priv)
@@ -109,7 +113,10 @@ static int cam_vfe_top_ver3_set_hw_clk_rate(
 		unsigned long min = cam_ife_turbo_min ? cam_ife_turbo_min :
 			soc_info->clk_rate[CAM_SVSL1_VOTE][soc_info->src_clk_idx];
 		bool boost = (cam_ife_force_turbo == 1) ||
-			(min && max_clk_rate >= min);
+			(min && max_clk_rate >= min) ||
+			atomic_read(&cam_isp_ovf_boost);
+		if (cam_ife_force_turbo == 2 && max_clk_rate < cam_ife_floor)
+			max_clk_rate = cam_ife_floor;
 		if (boost && turbo > max_clk_rate)
 			max_clk_rate = turbo;
 	}
