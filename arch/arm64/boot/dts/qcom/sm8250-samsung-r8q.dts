@@ -3,6 +3,7 @@
 /dts-v1/;
 
 #include "sm8250-samsung-common.dtsi"
+#include <dt-bindings/leds/common.h>
 
 / {
 	model = "Samsung Galaxy S20 FE";
@@ -124,6 +125,32 @@
 		clocks = <&gcc GCC_GP2_CLK>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&vib_pwm_default>;
+	};
+
+	led-controller-ktd2692 {
+		compatible = "kinetic,ktd2692";
+		ctrl-gpios = <&tlmm 126 GPIO_ACTIVE_HIGH>;
+		aux-gpios = <&tlmm 117 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&flash_led_default>;
+
+		led {
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_WHITE>;
+			flash-max-microamp = <1000000>;
+			flash-max-timeout-us = <1835000>;
+			led-max-microamp = <175000>;
+		};
+	};
+};
+
+
+&tlmm {
+	flash_led_default: flash-led-default-state {
+		pins = "gpio117", "gpio126";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 };
 
