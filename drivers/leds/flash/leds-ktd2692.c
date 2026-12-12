@@ -105,6 +105,7 @@ static int ktd2692_led_brightness_set(struct led_classdev *led_cdev,
 		led->mode = KTD2692_MODE_DISABLE;
 		gpiod_direction_output(led->aux_gpio, 0);
 	} else {
+		expresswire_write_u8(&led->props, KTD2692_REG_LVP_BASE); // downstream samsung
 		expresswire_write_u8(&led->props, brightness |
 					KTD2692_REG_MOVIE_CURRENT_BASE);
 		led->mode = KTD2692_MODE_MOVIE;
@@ -126,6 +127,7 @@ static int ktd2692_led_flash_strobe_set(struct led_classdev_flash *fled_cdev,
 	mutex_lock(&led->lock);
 
 	if (state) {
+		expresswire_write_u8(&led->props, KTD2692_REG_LVP_BASE); // downstream samsung
 		flash_tm_reg = GET_TIMEOUT_OFFSET(timeout->val, timeout->step);
 		expresswire_write_u8(&led->props, flash_tm_reg
 				| KTD2692_REG_FLASH_TIMEOUT_BASE);
@@ -190,6 +192,7 @@ static void ktd2692_setup(struct ktd2692_context *led)
 	expresswire_power_off(&led->props);
 	gpiod_direction_output(led->aux_gpio, 0);
 
+	expresswire_write_u8(&led->props, KTD2692_REG_LVP_BASE); // downstream samsung
 	expresswire_write_u8(&led->props, (KTD2692_MM_MIN_CURR_THRESHOLD_SCALE - 1)
 				 | KTD2692_REG_MM_MIN_CURR_THRESHOLD_BASE);
 	expresswire_write_u8(&led->props, KTD2692_FLASH_MODE_CURR_PERCENT(45)
@@ -215,12 +218,14 @@ static int ktd2692_parse_dt(struct ktd2692_context *led, struct device *dev,
 	if (!np)
 		return -ENXIO;
 
-	led->props.ctrl_gpio = devm_gpiod_get(dev, "ctrl", GPIOD_ASIS);
+	//led->props.ctrl_gpio = devm_gpiod_get(dev, "ctrl", GPIOD_ASIS);
+	led->props.ctrl_gpio = devm_gpiod_get(dev, "ctrl", GPIOD_OUT_LOW);
 	ret = PTR_ERR_OR_ZERO(led->props.ctrl_gpio);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot get ctrl-gpios\n");
 
-	led->aux_gpio = devm_gpiod_get_optional(dev, "aux", GPIOD_ASIS);
+	//led->aux_gpio = devm_gpiod_get_optional(dev, "aux", GPIOD_ASIS);
+	led->aux_gpio = devm_gpiod_get_optional(dev, "aux", GPIOD_OUT_LOW);
 	if (IS_ERR(led->aux_gpio))
 		return dev_err_probe(dev, PTR_ERR(led->aux_gpio), "cannot get aux-gpios\n");
 
