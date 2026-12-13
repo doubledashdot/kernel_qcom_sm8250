@@ -51,6 +51,7 @@ struct q6copp {
 	wait_queue_head_t wait;
 	struct list_head node;
 	struct q6adm *adm;
+	bool opened;
 };
 
 struct q6adm {
@@ -175,9 +176,11 @@ static void q6adm_free_copp(struct kref *ref)
 	unsigned long flags;
 	int ret;
 
-	ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
-	if (ret < 0)
-		dev_err(adm->dev, "Failed to close copp %d\n", ret);
+	if (c->opened) {
+		ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
+		if (ret < 0)
+			dev_err(adm->dev, "Failed to close copp %d\n", ret);
+	}
 
 	spin_lock_irqsave(&adm->copps_list_lock, flags);
 	clear_bit(c->copp_idx, &adm->copp_bitmap[c->afe_port]);
@@ -356,10 +359,17 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 
 	ret = q6dsp_map_channels(&open->dev_channel_mapping[0],
 				 channel_mode);
-	if (ret)
+	if (ret) {
+		dev_err(adm->dev, "Invalid channel mode %d for port 0x%x\n",
+			channel_mode, afe_port);
 		return ret;
+	}
 
-	return q6adm_apr_send_copp_pkt(adm, copp, pkt, ADM_CMDRSP_DEVICE_OPEN_V5);
+	ret = q6adm_apr_send_copp_pkt(adm, copp, pkt, ADM_CMDRSP_DEVICE_OPEN_V5);
+	if (ret > 0)
+		copp->opened = true;
+
+	return ret;
 }
 
 /**
