@@ -559,6 +559,14 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		packet->shdr.hdr.size += sizeof(*multi);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_VDEC_ENABLE_SUFFICIENT_SEQCHANGE_EVENT: {
+		struct hfi_enable *in = pdata;
+		struct hfi_enable *en = prop_data;
+
+		en->enable = in->enable;
+		packet->shdr.hdr.size += sizeof(*en);
+		break;
+	}
 	case HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL: {
 		struct hfi_buffer_size_actual *in = pdata, *sz = prop_data;
 
@@ -971,6 +979,17 @@ static int iris_hfi_gen1_set_multistream(struct iris_inst *inst, u32 plane)
 	return ret;
 }
 
+static int iris_hfi_gen1_set_sufficient_seqchange(struct iris_inst *inst, u32 plane)
+{
+	const u32 ptype = HFI_PROPERTY_PARAM_VDEC_ENABLE_SUFFICIENT_SEQCHANGE_EVENT;
+	struct hfi_enable en = { .enable = true };
+
+	if (inst->codec != V4L2_PIX_FMT_VP9)
+		return 0;
+
+	return hfi_gen1_set_property(inst, ptype, &en, sizeof(en));
+}
+
 static int iris_hfi_gen1_set_bufsize(struct iris_inst *inst, u32 plane)
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL;
@@ -1068,6 +1087,8 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 			iris_hfi_gen1_set_num_bufs},
 		{HFI_PROPERTY_PARAM_VDEC_MULTI_STREAM,
 			iris_hfi_gen1_set_multistream},
+		{HFI_PROPERTY_PARAM_VDEC_ENABLE_SUFFICIENT_SEQCHANGE_EVENT,
+			iris_hfi_gen1_set_sufficient_seqchange},
 		{HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL,
 			iris_hfi_gen1_set_bufsize},
 	};
