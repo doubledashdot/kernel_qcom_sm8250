@@ -269,6 +269,22 @@ static int msm_dp_display_lttpr_init(struct msm_dp_display_private *dp, u8 *dpcd
 	return lttpr_count;
 }
 
+static int msm_dp_read_dpcd_caps_retry(struct drm_dp_aux *aux,
+				       u8 dpcd[DP_RECEIVER_CAP_SIZE],
+				       int attempts, int delay_ms)
+{
+	int i, rc = -ETIMEDOUT;
+
+	for (i = 0; i < attempts; i++) {
+		rc = drm_dp_read_dpcd_caps(aux, dpcd);
+		if (!rc || (rc != -ETIMEDOUT && rc != -EIO))
+			break;
+		if (i + 1 < attempts)
+			msleep(delay_ms);
+	}
+	return rc;
+}
+
 static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 {
 	struct drm_connector *connector = dp->msm_dp_display.connector;
@@ -277,13 +293,17 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
 	const struct drm_edid *drm_edid = NULL;
 
-	rc = drm_dp_read_dpcd_caps(dp->aux, dpcd);
+	rc = msm_dp_read_dpcd_caps_retry(dp->aux, dpcd, 1, 0);
 	if (rc)
 		goto end;
 
 	dp->link->lttpr_count = msm_dp_display_lttpr_init(dp, dpcd);
 
 	rc = msm_dp_panel_read_link_caps(dp->panel, connector);
+	if (rc == -ETIMEDOUT || rc == -EIO) {
+		msleep(60);
+		rc = msm_dp_panel_read_link_caps(dp->panel, connector);
+	}
 	if (rc)
 		goto end;
 
@@ -410,6 +430,7 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
 static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 {
 	int ret;
+	bool phy_deinit;
 	struct platform_device *pdev = dp->msm_dp_display.pdev;
 
 	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
@@ -417,6 +438,9 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 			dp->link->sink_count);
 
 	guard(mutex)(&dp->plugged_lock);
+
+	if (dp->plugged)
+		return 0;
 
 	ret = pm_runtime_resume_and_get(&pdev->dev);
 	if (ret) {
@@ -426,17 +450,26 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
 
-	msm_dp_display_host_phy_init(dp);
+	phy_deinit = msm_dp_display_host_phy_init(dp);
 
 	ret = msm_dp_display_process_hpd_high(dp);
 
-	drm_dbg_dp(dp->drm_dev, "After, type=%d sink_count=%d\n",
+	drm_dbg_dp(dp->drm_dev, "After, type=%d sink_count=%d ret=%d\n",
 			dp->msm_dp_display.connector_type,
-			dp->link->sink_count);
+			dp->link->sink_count, ret);
+
+	if (ret) {
+		if (phy_deinit) {
+			msm_dp_aux_enable_xfers(dp->aux, false);
+			msm_dp_display_host_phy_exit(dp);
+		}
+		pm_runtime_put_sync(&pdev->dev);
+		return ret;
+	}
 
 	dp->plugged = true;
 
-	return ret;
+	return 0;
 };
 
 static void msm_dp_display_handle_plugged_change(struct msm_dp *msm_dp_display,
@@ -930,7 +963,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 		goto end;
 	}
 
-	ret = drm_dp_read_dpcd_caps(priv->aux, dpcd);
+	ret = msm_dp_read_dpcd_caps_retry(priv->aux, dpcd, priv->plugged ? 2 : 1, 80);
 	if (ret) {
 		DRM_DEBUG_DP("failed to read caps\n");
 		priv->plugged = false;
@@ -938,6 +971,10 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	}
 
 	ret = drm_dp_read_desc(priv->aux, &desc, drm_dp_is_branch(dpcd));
+	if (ret == -ETIMEDOUT || ret == -EIO) {
+		msleep(50);
+		ret = drm_dp_read_desc(priv->aux, &desc, drm_dp_is_branch(dpcd));
+	}
 	if (ret) {
 		DRM_DEBUG_DP("failed to read desc\n");
 		priv->plugged = false;
