@@ -27,7 +27,7 @@
 };
 
 &adsp {
-	firmware-name = "qcom/sm8250/Samsung/r8q/adsp.mbn";
+	firmware-name = "qcom/sm8250/Samsung/r8q/adsp.mdt";
 	status = "okay";
 };
 
@@ -36,17 +36,17 @@
  * "error -22 setting up firmware" (qcom_scm_pas_init_image); keep it off.
  */
 &cdsp {
-	firmware-name = "qcom/sm8250/Samsung/r8q/cdsp.mbn";
+	firmware-name = "qcom/sm8250/Samsung/r8q/cdsp.mdt";
 	status = "disabled";
 };
 
 &slpi {
-	firmware-name = "qcom/sm8250/Samsung/r8q/slpi.mbn";
+	firmware-name = "qcom/sm8250/Samsung/r8q/slpi.mdt";
 	status = "okay";
 };
 
 &venus {
-	firmware-name = "qcom/sm8250/Samsung/r8q/venus.mbn";
+	firmware-name = "qcom/sm8250/Samsung/r8q/venus.mdt";
 	status = "okay";
 };
 
