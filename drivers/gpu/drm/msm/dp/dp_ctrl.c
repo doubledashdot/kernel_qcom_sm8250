@@ -1388,8 +1388,9 @@ static int msm_dp_ctrl_set_vx_px(struct msm_dp_ctrl_private *ctrl,
 	return 0;
 }
 
-static int msm_dp_ctrl_update_phy_vx_px(struct msm_dp_ctrl_private *ctrl,
-					enum drm_dp_phy dp_phy)
+static int msm_dp_ctrl_program_phy_vx_px(struct msm_dp_ctrl_private *ctrl,
+					 enum drm_dp_phy dp_phy,
+					 bool allow_v0)
 {
 	struct msm_dp_link *link = ctrl->link;
 	int lane, lane_cnt, reg;
@@ -1398,6 +1399,9 @@ static int msm_dp_ctrl_update_phy_vx_px(struct msm_dp_ctrl_private *ctrl,
 	u32 max_level_reached = 0;
 	u32 voltage_swing_level = link->phy_params.v_level;
 	u32 pre_emphasis_level = link->phy_params.p_level;
+
+	if (!allow_v0 && link->link_params.rate >= 540000 && voltage_swing_level < 1)
+		voltage_swing_level = 1;
 
 	drm_dbg_dp(ctrl->drm_dev,
 		"voltage level: %d emphasis level: %d\n",
@@ -1442,6 +1446,12 @@ static int msm_dp_ctrl_update_phy_vx_px(struct msm_dp_ctrl_private *ctrl,
 		ret = 0;
 
 	return ret;
+}
+
+static int msm_dp_ctrl_update_phy_vx_px(struct msm_dp_ctrl_private *ctrl,
+					enum drm_dp_phy dp_phy)
+{
+	return msm_dp_ctrl_program_phy_vx_px(ctrl, dp_phy, false);
 }
 
 static bool msm_dp_ctrl_train_pattern_set(struct msm_dp_ctrl_private *ctrl,
@@ -1670,6 +1680,57 @@ static int msm_dp_ctrl_link_train_2(struct msm_dp_ctrl_private *ctrl,
 
 	}
 
+	/* Fallback sweep of valid (v, p) pairs (plus TPS2 fallback if TPS3 stalls EQ) */
+	{
+		static const u8 vp_sweep[][2] = {
+			{0, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 2},
+			{2, 0}, {1, 2}, {2, 1}, {3, 0}, {0, 3}
+		};
+		int pass;
+
+		for (pass = 0; pass < 2; pass++) {
+			if (pass == 1) {
+				if (state_ctrl_bit != 3)
+					break;
+				msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, 0);
+				ret = msm_dp_ctrl_set_pattern_state_bit(ctrl, 2);
+				if (ret)
+					return ret;
+				msm_dp_ctrl_train_pattern_set(ctrl,
+						DP_TRAINING_PATTERN_2, dp_phy);
+			}
+			for (tries = 0; tries < ARRAY_SIZE(vp_sweep); tries++) {
+				ctrl->link->phy_params.v_level = vp_sweep[tries][0];
+				ctrl->link->phy_params.p_level = vp_sweep[tries][1];
+				ret = msm_dp_ctrl_program_phy_vx_px(ctrl, dp_phy, true);
+				if (ret)
+					return ret;
+				fsleep(max(delay_us, 2000));
+				ret = drm_dp_dpcd_read_phy_link_status(ctrl->aux,
+								       dp_phy,
+								       link_status);
+				if (ret)
+					return ret;
+				if (drm_dp_channel_eq_ok(link_status,
+					ctrl->link->link_params.num_lanes)) {
+					DRM_INFO("train_2 EQ passed on pass=%d v=%d p=%d rate=%d lanes=%d\n",
+						 pass,
+						 ctrl->link->phy_params.v_level,
+						 ctrl->link->phy_params.p_level,
+						 ctrl->link->link_params.rate,
+						 ctrl->link->link_params.num_lanes);
+					return 0;
+				}
+			}
+		}
+	}
+
+	DRM_ERROR("train_2 timeout: rate=%d lanes=%d v=%d p=%d status=%6ph\n",
+		  ctrl->link->link_params.rate,
+		  ctrl->link->link_params.num_lanes,
+		  ctrl->link->phy_params.v_level,
+		  ctrl->link->phy_params.p_level,
+		  link_status);
 	return -ETIMEDOUT;
 }
 
@@ -2382,7 +2443,7 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 	int rc = 0;
 	struct msm_dp_ctrl_private *ctrl;
 	u32 rate;
-	int link_train_max_retries = 5;
+	int link_train_max_retries = 8;
 	u32 const phy_cts_pixel_clk_khz = 148500;
 	u8 link_status[DP_LINK_STATUS_SIZE];
 	unsigned int training_step;
@@ -2427,10 +2488,8 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 			break;
 		} else if (training_step == DP_TRAINING_1) {
 			/* link train_1 failed */
-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
+			if (drm_dp_dpcd_read_link_status(ctrl->aux, link_status) < 0)
 				break;
-
-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
 
 			rc = msm_dp_ctrl_link_rate_down_shift(ctrl);
 			if (rc < 0) { /* already in RBR = 1.6G */
@@ -2452,15 +2511,11 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 			}
 		} else if (training_step == DP_TRAINING_2) {
 			/* link train_2 failed */
-			if (!msm_dp_aux_is_link_connected(ctrl->aux))
+			if (drm_dp_dpcd_read_link_status(ctrl->aux, link_status) < 0)
 				break;
 
-			drm_dp_dpcd_read_link_status(ctrl->aux, link_status);
-
-			if (!drm_dp_clock_recovery_ok(link_status,
-					ctrl->link->link_params.num_lanes))
-				rc = msm_dp_ctrl_link_rate_down_shift(ctrl);
-			else
+			rc = msm_dp_ctrl_link_rate_down_shift(ctrl);
+			if (rc < 0)
 				rc = msm_dp_ctrl_link_lane_down_shift(ctrl, panel);
 
 			if (rc < 0) {
