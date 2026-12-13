@@ -79,11 +79,14 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	int ret;
 
 	rate->min = rate->max = 48000;
-	channels->min = channels->max = 2;
+	if (snd_soc_rtd_to_cpu(rtd, 0)->id != VA_CODEC_DMA_TX_0)
+		channels->min = channels->max = 2;
 
 	ret = qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
+	snd_mask_none(fmt);
+	/* Q6 routing and CS35L41 use 24-bit words in 32-bit slots. */
 	if (!ret && cpu_cfg.slot_width == 32)
-		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
 	else
 		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
