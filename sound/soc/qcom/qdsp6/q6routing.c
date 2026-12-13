@@ -411,9 +411,24 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 		return -EINVAL;
 	}
 
-	pdata = &routing_data->port_data[session->port_id];
-
 	mutex_lock(&routing_data->lock);
+	if (session->port_id < 0 || session->port_id >= AFE_MAX_PORTS) {
+		dev_err(routing_data->dev, "Invalid port %d for MultiMedia%d Session\n",
+			session->port_id, fedai_id);
+		mutex_unlock(&routing_data->lock);
+		return -EINVAL;
+	}
+
+	pdata = &routing_data->port_data[session->port_id];
+	if (!pdata->channels || !pdata->sample_rate || !pdata->bits_per_sample) {
+		dev_err(routing_data->dev,
+			"Port %d not configured (ch=%d rate=%d bits=%d) for stream %d\n",
+			session->port_id, pdata->channels, pdata->sample_rate,
+			pdata->bits_per_sample, stream_id);
+		mutex_unlock(&routing_data->lock);
+		return -EINVAL;
+	}
+
 	session->fedai_id = fedai_id;
 
 	session->path_type = pdata->path_type;
@@ -1171,7 +1186,10 @@ static int routing_hw_params(struct snd_soc_component *component,
 			session->bits_per_sample = 24;
 		break;
 	default:
-		break;
+		dev_err(component->dev, "Unsupported PCM format %d on port %u\n",
+			params_format(params), be_id);
+		mutex_unlock(&data->lock);
+		return -EINVAL;
 	}
 
 	mutex_unlock(&data->lock);
