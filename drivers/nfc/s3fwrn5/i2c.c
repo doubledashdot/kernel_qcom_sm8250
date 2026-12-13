@@ -8,29 +8,62 @@
 
 #include <linux/clk.h>
 #include <linux/i2c.h>
+#include <linux/ioctl.h>
 #include <linux/gpio/consumer.h>
 #include <linux/delay.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/poll.h>
+#include <linux/skbuff.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
 
 #include <net/nfc/nfc.h>
 
 #include "phy_common.h"
 
 #define S3FWRN5_I2C_DRIVER_NAME "s3fwrn5_i2c"
+#define S3FWRN5_NCI_RAW_NAME "s3fwrn5-nci"
+#define S3FWRN5_NCI_RAW_MAX_FRAME 512
+#define S3FWRN5_NCI_RAW_MAX_QUEUE 64
+#define S3FWRN5_NCI_IOC_POWER_CYCLE _IO('N', 1)
 
 struct s3fwrn5_i2c_phy {
 	struct phy_common common;
 	struct i2c_client *i2c_dev;
 	struct clk *clk;
 
+	struct miscdevice raw_miscdev;
+	struct sk_buff_head rx_queue;
+	wait_queue_head_t rx_wait;
+	bool raw_open;
+
 	unsigned int irq_skip:1;
 };
+
+static void s3fwrn5_i2c_raw_power_on(struct s3fwrn5_i2c_phy *phy)
+{
+	s3fwrn5_phy_power_ctrl(&phy->common, S3FWRN5_MODE_NCI);
+	gpiod_set_value(phy->common.gpio_fw_wake, 1);
+	msleep(S3FWRN5_EN_WAIT_TIME);
+	phy->irq_skip = false;
+}
+
+static void s3fwrn5_i2c_raw_power_off(struct s3fwrn5_i2c_phy *phy)
+{
+	phy->irq_skip = true;
+	gpiod_set_value(phy->common.gpio_fw_wake, 0);
+	s3fwrn5_phy_power_ctrl(&phy->common, S3FWRN5_MODE_COLD);
+}
 
 static void s3fwrn5_i2c_set_mode(void *phy_id, enum s3fwrn5_mode mode)
 {
 	struct s3fwrn5_i2c_phy *phy = phy_id;
 
 	mutex_lock(&phy->common.mutex);
+
+	if (phy->raw_open)
+		goto out;
 
 	if (s3fwrn5_phy_power_ctrl(&phy->common, mode) == false)
 		goto out;
@@ -112,8 +145,176 @@ static int s3fwrn5_i2c_read(struct s3fwrn5_i2c_phy *phy)
 	}
 
 out:
+	if (phy->raw_open) {
+		if (skb_queue_len(&phy->rx_queue) >= S3FWRN5_NCI_RAW_MAX_QUEUE)
+			kfree_skb(skb_dequeue(&phy->rx_queue));
+		skb_queue_tail(&phy->rx_queue, skb);
+		wake_up_interruptible(&phy->rx_wait);
+		return 0;
+	}
+
 	return s3fwrn5_recv_frame(phy->common.ndev, skb, phy->common.mode);
 }
+
+static int s3fwrn5_i2c_raw_open(struct inode *inode, struct file *filp)
+{
+	struct s3fwrn5_i2c_phy *phy = container_of(filp->private_data,
+						   struct s3fwrn5_i2c_phy,
+						   raw_miscdev);
+
+	mutex_lock(&phy->common.mutex);
+	if (phy->raw_open || phy->common.mode != S3FWRN5_MODE_COLD) {
+		mutex_unlock(&phy->common.mutex);
+		return -EBUSY;
+	}
+
+	skb_queue_purge(&phy->rx_queue);
+	WRITE_ONCE(phy->raw_open, true);
+	s3fwrn5_i2c_raw_power_on(phy);
+	mutex_unlock(&phy->common.mutex);
+
+	filp->private_data = phy;
+	return 0;
+}
+
+static int s3fwrn5_i2c_raw_release(struct inode *inode, struct file *filp)
+{
+	struct s3fwrn5_i2c_phy *phy = filp->private_data;
+
+	mutex_lock(&phy->common.mutex);
+	WRITE_ONCE(phy->raw_open, false);
+	s3fwrn5_i2c_raw_power_off(phy);
+	mutex_unlock(&phy->common.mutex);
+
+	skb_queue_purge(&phy->rx_queue);
+	wake_up_interruptible_all(&phy->rx_wait);
+	return 0;
+}
+
+static ssize_t s3fwrn5_i2c_raw_read(struct file *filp, char __user *buf,
+				    size_t count, loff_t *ppos)
+{
+	struct s3fwrn5_i2c_phy *phy = filp->private_data;
+	struct sk_buff *skb;
+	size_t len;
+	int ret;
+
+	for (;;) {
+		skb = skb_dequeue(&phy->rx_queue);
+		if (skb)
+			break;
+
+		if (!READ_ONCE(phy->raw_open))
+			return 0;
+
+		if (filp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		ret = wait_event_interruptible(phy->rx_wait,
+					       !skb_queue_empty(&phy->rx_queue) ||
+					       !READ_ONCE(phy->raw_open));
+		if (ret)
+			return ret;
+	}
+
+	len = skb->len;
+	if (count < len) {
+		skb_queue_head(&phy->rx_queue, skb);
+		return -EMSGSIZE;
+	}
+
+	if (copy_to_user(buf, skb->data, len)) {
+		kfree_skb(skb);
+		return -EFAULT;
+	}
+
+	kfree_skb(skb);
+	return len;
+}
+
+static ssize_t s3fwrn5_i2c_raw_write(struct file *filp, const char __user *buf,
+				     size_t count, loff_t *ppos)
+{
+	struct s3fwrn5_i2c_phy *phy = filp->private_data;
+	u8 kbuf[S3FWRN5_NCI_RAW_MAX_FRAME];
+	int ret;
+
+	if (count == 0 || count > sizeof(kbuf))
+		return -EINVAL;
+
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+
+	mutex_lock(&phy->common.mutex);
+	if (!phy->raw_open || phy->common.mode != S3FWRN5_MODE_NCI) {
+		mutex_unlock(&phy->common.mutex);
+		return -ENODEV;
+	}
+
+	phy->irq_skip = false;
+	ret = i2c_master_send(phy->i2c_dev, kbuf, count);
+	if (ret == -EREMOTEIO) {
+		usleep_range(110000, 120000);
+		ret = i2c_master_send(phy->i2c_dev, kbuf, count);
+	}
+	mutex_unlock(&phy->common.mutex);
+
+	if (ret < 0)
+		return ret;
+
+	if ((size_t)ret != count)
+		return -EREMOTEIO;
+
+	return ret;
+}
+
+static __poll_t s3fwrn5_i2c_raw_poll(struct file *filp, poll_table *wait)
+{
+	struct s3fwrn5_i2c_phy *phy = filp->private_data;
+	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
+
+	poll_wait(filp, &phy->rx_wait, wait);
+
+	if (!skb_queue_empty(&phy->rx_queue))
+		mask |= EPOLLIN | EPOLLRDNORM;
+
+	if (!READ_ONCE(phy->raw_open))
+		mask |= EPOLLHUP;
+
+	return mask;
+}
+
+static long s3fwrn5_i2c_raw_ioctl(struct file *filp, unsigned int cmd,
+				  unsigned long arg)
+{
+	struct s3fwrn5_i2c_phy *phy = filp->private_data;
+
+	if (cmd != S3FWRN5_NCI_IOC_POWER_CYCLE)
+		return -ENOTTY;
+
+	mutex_lock(&phy->common.mutex);
+	if (!phy->raw_open) {
+		mutex_unlock(&phy->common.mutex);
+		return -ENODEV;
+	}
+
+	s3fwrn5_i2c_raw_power_off(phy);
+	skb_queue_purge(&phy->rx_queue);
+	s3fwrn5_i2c_raw_power_on(phy);
+	mutex_unlock(&phy->common.mutex);
+
+	return 0;
+}
+
+static const struct file_operations s3fwrn5_i2c_raw_fops = {
+	.owner = THIS_MODULE,
+	.open = s3fwrn5_i2c_raw_open,
+	.release = s3fwrn5_i2c_raw_release,
+	.read = s3fwrn5_i2c_raw_read,
+	.write = s3fwrn5_i2c_raw_write,
+	.poll = s3fwrn5_i2c_raw_poll,
+	.unlocked_ioctl = s3fwrn5_i2c_raw_ioctl,
+};
 
 static irqreturn_t s3fwrn5_i2c_irq_thread_fn(int irq, void *phy_id)
 {
@@ -154,6 +355,8 @@ static int s3fwrn5_i2c_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	mutex_init(&phy->common.mutex);
+	skb_queue_head_init(&phy->rx_queue);
+	init_waitqueue_head(&phy->rx_wait);
 	phy->common.mode = S3FWRN5_MODE_COLD;
 	phy->irq_skip = true;
 
@@ -190,6 +393,15 @@ static int s3fwrn5_i2c_probe(struct i2c_client *client)
 	if (ret)
 		goto s3fwrn5_remove;
 
+	phy->raw_miscdev.minor = MISC_DYNAMIC_MINOR;
+	phy->raw_miscdev.name = S3FWRN5_NCI_RAW_NAME;
+	phy->raw_miscdev.fops = &s3fwrn5_i2c_raw_fops;
+	phy->raw_miscdev.parent = &client->dev;
+
+	ret = misc_register(&phy->raw_miscdev);
+	if (ret)
+		goto s3fwrn5_remove;
+
 	return 0;
 
 s3fwrn5_remove:
@@ -200,6 +412,15 @@ s3fwrn5_remove:
 static void s3fwrn5_i2c_remove(struct i2c_client *client)
 {
 	struct s3fwrn5_i2c_phy *phy = i2c_get_clientdata(client);
+
+	misc_deregister(&phy->raw_miscdev);
+
+	mutex_lock(&phy->common.mutex);
+	WRITE_ONCE(phy->raw_open, false);
+	mutex_unlock(&phy->common.mutex);
+
+	skb_queue_purge(&phy->rx_queue);
+	wake_up_interruptible_all(&phy->rx_wait);
 
 	s3fwrn5_remove(phy->common.ndev);
 }
