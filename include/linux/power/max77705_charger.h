@@ -188,6 +188,8 @@ struct max77705_charger_data {
 	struct workqueue_struct *wqueue;
 	struct work_struct	chgin_work;
 	struct power_supply	*psy_chg;
+	struct mutex		mode_lock;
+	bool			otg_enabled;
 };
 
 #endif /* __MAX77705_CHARGER_H */
