@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string_choices.h>
 #include <linux/workqueue.h>
 #include <linux/regulator/consumer.h>
@@ -58,6 +59,7 @@ struct max77693_haptic {
 
 	bool enabled;
 	bool suspend_state;
+	spinlock_t lock;
 	unsigned int magnitude;
 	unsigned int pwm_duty;
 	enum max77693_haptic_motor_type type;
@@ -66,13 +68,15 @@ struct max77693_haptic {
 	struct work_struct work;
 };
 
-static int max77693_haptic_set_duty_cycle(struct max77693_haptic *haptic)
+static int max77693_haptic_set_duty_cycle(struct max77693_haptic *haptic,
+					  unsigned int pwm_duty)
 {
 	struct pwm_state state;
 	int error;
 
 	pwm_init_state(haptic->pwm_dev, &state);
-	state.duty_cycle = (state.period + haptic->pwm_duty) / 2;
+	state.duty_cycle = (state.period + pwm_duty) / 2;
+	state.enabled = true;
 
 	error = pwm_apply_might_sleep(haptic->pwm_dev, &state);
 	if (error) {
@@ -176,7 +180,8 @@ static int max77693_haptic_lowsys(struct max77693_haptic *haptic, bool enable)
 	return 0;
 }
 
-static void max77693_haptic_enable(struct max77693_haptic *haptic)
+static void max77693_haptic_enable(struct max77693_haptic *haptic,
+				   unsigned int pwm_duty)
 {
 	struct pwm_state state;
 	int error;
@@ -185,7 +190,7 @@ static void max77693_haptic_enable(struct max77693_haptic *haptic)
 		return;
 
 	pwm_init_state(haptic->pwm_dev, &state);
-	state.duty_cycle = (state.period + haptic->pwm_duty) / 2;
+	state.duty_cycle = (state.period + pwm_duty) / 2;
 	state.enabled = true;
 
 	error = pwm_apply_might_sleep(haptic->pwm_dev, &state);
@@ -241,13 +246,20 @@ static void max77693_haptic_play_work(struct work_struct *work)
 {
 	struct max77693_haptic *haptic =
 			container_of(work, struct max77693_haptic, work);
+	unsigned long flags;
+	unsigned int magnitude, pwm_duty;
 
-	if (!haptic->magnitude)
+	spin_lock_irqsave(&haptic->lock, flags);
+	magnitude = haptic->magnitude;
+	pwm_duty = haptic->pwm_duty;
+	spin_unlock_irqrestore(&haptic->lock, flags);
+
+	if (!magnitude)
 		max77693_haptic_disable(haptic);
 	else if (haptic->enabled)
-		max77693_haptic_set_duty_cycle(haptic);
+		max77693_haptic_set_duty_cycle(haptic, pwm_duty);
 	else
-		max77693_haptic_enable(haptic);
+		max77693_haptic_enable(haptic, pwm_duty);
 }
 
 static int max77693_haptic_play_effect(struct input_dev *dev, void *data,
@@ -255,11 +267,13 @@ static int max77693_haptic_play_effect(struct input_dev *dev, void *data,
 {
 	struct max77693_haptic *haptic = input_get_drvdata(dev);
 	struct pwm_args pargs;
+	unsigned long flags;
+	unsigned int magnitude, pwm_duty;
 	u64 period_mag_multi;
 
-	haptic->magnitude = effect->u.rumble.strong_magnitude;
-	if (!haptic->magnitude)
-		haptic->magnitude = effect->u.rumble.weak_magnitude;
+	magnitude = effect->u.rumble.strong_magnitude;
+	if (!magnitude)
+		magnitude = effect->u.rumble.weak_magnitude;
 
 	/*
 	 * The magnitude comes from force-feedback interface.
@@ -267,9 +281,13 @@ static int max77693_haptic_play_effect(struct input_dev *dev, void *data,
 	 * - pwm_duty = (magnitude * pwm_period) / MAX_MAGNITUDE(0xFFFF)
 	 */
 	pwm_get_args(haptic->pwm_dev, &pargs);
-	period_mag_multi = (u64)pargs.period * haptic->magnitude;
-	haptic->pwm_duty = (unsigned int)(period_mag_multi >>
-						MAX_MAGNITUDE_SHIFT);
+	period_mag_multi = (u64)pargs.period * magnitude;
+	pwm_duty = (unsigned int)(period_mag_multi >> MAX_MAGNITUDE_SHIFT);
+
+	spin_lock_irqsave(&haptic->lock, flags);
+	haptic->magnitude = magnitude;
+	haptic->pwm_duty = pwm_duty;
+	spin_unlock_irqrestore(&haptic->lock, flags);
 
 	schedule_work(&haptic->work);
 
@@ -344,6 +362,7 @@ static int max77693_haptic_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
+	spin_lock_init(&haptic->lock);
 	INIT_WORK(&haptic->work, max77693_haptic_play_work);
 
 	/* Get pwm and regulatot for haptic device */
@@ -410,7 +429,14 @@ static int max77693_haptic_resume(struct device *dev)
 	struct max77693_haptic *haptic = platform_get_drvdata(pdev);
 
 	if (haptic->suspend_state) {
-		max77693_haptic_enable(haptic);
+		unsigned long flags;
+		unsigned int pwm_duty;
+
+		spin_lock_irqsave(&haptic->lock, flags);
+		pwm_duty = haptic->pwm_duty;
+		spin_unlock_irqrestore(&haptic->lock, flags);
+
+		max77693_haptic_enable(haptic, pwm_duty);
 		haptic->suspend_state = false;
 	}
 
