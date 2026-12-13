@@ -51,6 +51,11 @@
 	status = "disabled";
 };
 
+&venus {
+	firmware-name = "qcom/sm8250/Samsung/r8q/venus.mbn";
+	status = "okay";
+};
+
 &gmu {
 	status = "okay";
 };
