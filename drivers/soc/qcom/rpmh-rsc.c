@@ -438,6 +438,71 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
  *
  * Return: IRQ_HANDLED
  */
+static inline void rpmh_rsc_clear_tcs(struct rsc_drv *drv, int tcs_id)
+{
+	struct tcs_group *tcs;
+	int j;
+
+	__tcs_set_trigger(drv, tcs_id, false);
+	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
+	writel_relaxed(BIT(tcs_id), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+
+	for (j = 0; j < TCS_TYPE_NR; j++) {
+		tcs = &drv->tcs[j];
+		if (tcs->mask & BIT(tcs_id)) {
+			tcs->req[tcs_id - tcs->offset] = NULL;
+			break;
+		}
+	}
+
+	clear_bit(tcs_id, drv->tcs_in_use);
+	if (!drv->tcs[ACTIVE_TCS].num_tcs)
+		enable_tcs_irq(drv, tcs_id, false);
+}
+
+static void rpmh_rsc_reclaim_stuck_tcs(struct rsc_drv *drv,
+				       struct tcs_group *tcs)
+{
+	unsigned long max = tcs->offset + tcs->num_tcs;
+	int i = tcs->offset;
+
+	lockdep_assert_held(&drv->lock);
+
+	for_each_set_bit_from(i, drv->tcs_in_use, max) {
+		if (!time_after(jiffies,
+				drv->tcs_claim_jiffies[i] + msecs_to_jiffies(10000)))
+			continue;
+
+		dev_warn_ratelimited(drv->dev,
+				     "reclaiming timed-out TCS %d\n", i);
+		rpmh_rsc_clear_tcs(drv, i);
+	}
+}
+
+void rpmh_rsc_abort_req(struct rsc_drv *drv, const struct tcs_request *msg)
+{
+	unsigned long flags;
+	struct tcs_group *tcs;
+	int i, j;
+
+	spin_lock_irqsave(&drv->lock, flags);
+	for (j = 0; j < TCS_TYPE_NR; j++) {
+		tcs = &drv->tcs[j];
+		for (i = 0; i < tcs->num_tcs; i++) {
+			int tcs_id = tcs->offset + i;
+
+			if (tcs->req[i] == msg) {
+				dev_warn_ratelimited(drv->dev,
+						     "aborting timed-out req on TCS %d\n",
+						     tcs_id);
+				rpmh_rsc_clear_tcs(drv, tcs_id);
+			}
+		}
+	}
+	spin_unlock_irqrestore(&drv->lock, flags);
+	wake_up(&drv->tcs_wait);
+}
+
 static irqreturn_t tcs_tx_done(int irq, void *p)
 {
 	struct rsc_drv *drv = p;
@@ -449,9 +514,14 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 
 	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
+		spin_lock(&drv->lock);
 		req = get_req_from_tcs(drv, i);
-		if (WARN_ON(!req))
-			goto skip;
+		if (WARN_ON(!req)) {
+			rpmh_rsc_clear_tcs(drv, i);
+			spin_unlock(&drv->lock);
+			wake_up(&drv->tcs_wait);
+			continue;
+		}
 
 		trace_rpmh_tx_done(drv, i, req);
 
@@ -460,27 +530,11 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 			req->cmds[0].data = read_tcs_reg(drv, reg, i);
 		}
 
-		/* Clear AMC trigger & enable modes and
-		 * disable interrupt for this TCS
-		 */
-		__tcs_set_trigger(drv, i, false);
-skip:
-		/* Reclaim the TCS */
-		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
-		writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
-		spin_lock(&drv->lock);
-		clear_bit(i, drv->tcs_in_use);
-		/*
-		 * Disable interrupt for WAKE TCS to avoid being
-		 * spammed with interrupts coming when the solver
-		 * sends its wake votes.
-		 */
-		if (!drv->tcs[ACTIVE_TCS].num_tcs)
-			enable_tcs_irq(drv, i, false);
+		/* Clear AMC trigger & enable modes, disable irq & reclaim TCS */
+		rpmh_rsc_clear_tcs(drv, i);
 		spin_unlock(&drv->lock);
 		wake_up(&drv->tcs_wait);
-		if (req)
-			rpmh_tx_done(req);
+		rpmh_tx_done(req);
 	}
 
 	return IRQ_HANDLED;
@@ -669,11 +723,20 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 
 	spin_lock_irq(&drv->lock);
 
-	/* Wait forever for a free tcs. It better be there eventually! */
-	wait_event_lock_irq(drv->tcs_wait,
-			    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
-			    drv->lock);
+	/* Wait up to 10s for a free TCS, then reclaim any stuck slot. */
+	wait_event_lock_irq_timeout(drv->tcs_wait,
+				    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
+				    drv->lock, msecs_to_jiffies(10000));
+	if (tcs_id < 0) {
+		rpmh_rsc_reclaim_stuck_tcs(drv, tcs);
+		tcs_id = claim_tcs_for_req(drv, tcs, msg);
+		if (tcs_id < 0) {
+			spin_unlock_irq(&drv->lock);
+			return -ETIMEDOUT;
+		}
+	}
 
+	drv->tcs_claim_jiffies[tcs_id] = jiffies;
 	tcs->req[tcs_id - tcs->offset] = msg;
 	set_bit(tcs_id, drv->tcs_in_use);
 	if (msg->state == RPMH_ACTIVE_ONLY_STATE && tcs->type != ACTIVE_TCS) {
