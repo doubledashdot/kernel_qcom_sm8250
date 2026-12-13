@@ -767,7 +767,7 @@
 		port {
 			imx616_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <1028000000 1108000000>;
+				link-frequencies = /bits/ 64 <514000000 554000000>;
 				remote-endpoint = <&csiphy3_ep>;
 			};
 		};
