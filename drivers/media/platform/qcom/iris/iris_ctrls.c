@@ -340,7 +340,7 @@ static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
 
 	inst->fw_caps[cap_id].value = ctrl->val;
 
-	if (vb2_is_streaming(q)) {
+	if (vb2_is_streaming(q) && inst->state != IRIS_INST_ERROR) {
 		if (cap[cap_id].set)
 			cap[cap_id].set(inst, cap_id);
 	}
@@ -623,25 +623,27 @@ int iris_set_profile_level_gen1(struct iris_inst *inst, enum platform_inst_fw_ca
 	return hfi_ops->session_set_property(inst, hfi_id,
 					     HFI_HOST_FLAGS_NONE,
 					     iris_get_port_info(inst, cap_id),
-					     HFI_PAYLOAD_U32_ENUM,
-					     &pl, sizeof(u32));
+					     HFI_PAYLOAD_STRUCTURE,
+					     &pl, sizeof(pl));
 }
 
 int iris_set_header_mode_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
-	u32 header_mode = inst->fw_caps[cap_id].value;
-	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
+	u32 prepend_sps_pps = inst->fw_caps[PREPEND_SPSPPS_TO_IDR].value;
+	u32 header_mode = inst->fw_caps[HEADER_MODE].value;
+	u32 hfi_id = inst->fw_caps[HEADER_MODE].hfi_id;
 	u32 hfi_val;
 
-	if (header_mode == V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE)
-		hfi_val = 0;
-	else
+	if (prepend_sps_pps ||
+	    header_mode == V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME)
 		hfi_val = 1;
+	else
+		hfi_val = 0;
 
 	return hfi_ops->session_set_property(inst, hfi_id,
 					 HFI_HOST_FLAGS_NONE,
-				     iris_get_port_info(inst, cap_id),
+				     iris_get_port_info(inst, HEADER_MODE),
 				     HFI_PAYLOAD_U32,
 				     &hfi_val, sizeof(u32));
 }
