@@ -1144,6 +1144,39 @@
 	};
 };
 
+&usb_1_dwc3 {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+};
+
+&usb_1_dwc3_hs_out {
+	remote-endpoint = <&max77705_usbc_hs_in>;
+};
+
+&usb_1_qmpphy {
+	vdda-phy-supply = <&vreg_l18a_0p9>;
+	vdda-pll-supply = <&vreg_l9a_1p2>;
+	mode-switch;
+	orientation-switch;
+
+	status = "okay";
+};
+
+&usb_1_qmpphy_out {
+	remote-endpoint = <&max77705_usbc_ss_in>;
+};
+
+&mdss_dp {
+	status = "okay";
+};
+
+&mdss_dp_out {
+	data-lanes = <0 1>;
+	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000>;
+	remote-endpoint = <&max77705_usbc_dp_in>;
+};
+
 &tlmm {
 	dp_sbu_mux_default: dp-sbu-mux-default-state {
 		pins = "gpio10", "gpio47";
