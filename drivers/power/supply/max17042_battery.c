@@ -151,7 +151,7 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
 	u32 data;
 
 	ret = power_supply_am_i_supplied(chip->battery);
-	if (ret < 0) {
+	if (ret < 0 && !chip->enable_current_sense) {
 		*status = POWER_SUPPLY_STATUS_UNKNOWN;
 		return 0;
 	}
