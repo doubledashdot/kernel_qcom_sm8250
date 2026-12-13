@@ -220,10 +220,19 @@ iris_hfi_gen1_sys_event_notify(struct iris_core *core, void *packet)
 	struct hfi_msg_event_notify_pkt *pkt = packet;
 	struct iris_inst *instance;
 
-	if (pkt->event_id == HFI_EVENT_SYS_ERROR)
+	if (pkt->event_id == HFI_EVENT_SYS_ERROR) {
 		dev_err(core->dev, "sys error (type: %x, session id:%x, data1:%x, data2:%x)\n",
 			pkt->event_id, pkt->shdr.session_id, pkt->event_data1,
 			pkt->event_data2);
+		if (core->sfr_vaddr) {
+			u32 sfr_sz = *((u32 *)core->sfr_vaddr);
+			char *sfr_msg = (char *)core->sfr_vaddr + sizeof(u32);
+
+			if (sfr_sz > sizeof(u32) && sfr_msg[0])
+				dev_err(core->dev, "SFR: %.*s\n",
+					min_t(u32, sfr_sz - sizeof(u32), 256), sfr_msg);
+		}
+	}
 
 	core->state = IRIS_CORE_ERROR;
 
@@ -349,7 +358,9 @@ static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
 	bool found = false;
 
 	/* EOS buffer sent via drain won't be in v4l2 buffer list */
-	if (pkt->packet_buffer == 0xdeadb000)
+	if (pkt->packet_buffer == 0xdeadb000 || pkt->input_tag == 0xdeadb000 ||
+	    (inst->core->eos_daddr && pkt->packet_buffer == inst->core->eos_daddr) ||
+	    (!pkt->packet_buffer && !pkt->filled_len))
 		return;
 
 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, m2m_buffer, n) {
