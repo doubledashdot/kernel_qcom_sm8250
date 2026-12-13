@@ -135,6 +135,7 @@
 		pinctrl-0 = <&flash_led_default>;
 
 		led {
+			label = "white:flash";
 			function = LED_FUNCTION_FLASH;
 			color = <LED_COLOR_ID_WHITE>;
 			flash-max-microamp = <1000000>;
