@@ -110,8 +110,10 @@ struct iris_core {
 	enum iris_core_state			state;
 	dma_addr_t				iface_q_table_daddr;
 	dma_addr_t				sfr_daddr;
+	dma_addr_t				eos_daddr;
 	void					*iface_q_table_vaddr;
 	void					*sfr_vaddr;
+	void					*eos_vaddr;
 	struct iris_iface_q_info		command_queue;
 	struct iris_iface_q_info		message_queue;
 	struct iris_iface_q_info		debug_queue;
