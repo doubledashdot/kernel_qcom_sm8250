@@ -141,12 +141,21 @@ static bool can_do_async(struct drm_atomic_commit *state,
 {
 	struct drm_connector_state *connector_state;
 	struct drm_connector *connector;
+	struct drm_plane_state *old_plane_state, *new_plane_state;
+	struct drm_plane *plane;
 	struct drm_crtc_state *crtc_state;
 	struct drm_crtc *crtc;
 	int i, num_crtcs = 0;
 
 	if (!(state->legacy_cursor_update || state->async_update))
 		return false;
+
+	/* Never unmap an active FB before the deferred vsync flush completes. */
+	for_each_oldnew_plane_in_state(state, plane, old_plane_state,
+				       new_plane_state, i) {
+		if (old_plane_state->fb != new_plane_state->fb)
+			return false;
+	}
 
 	/* any connector change, means slow path: */
 	for_each_new_connector_in_state(state, connector, connector_state, i)
