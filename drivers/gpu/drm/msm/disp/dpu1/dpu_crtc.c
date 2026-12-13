@@ -1423,7 +1423,8 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut)
+	if (crtc_state->ctm || crtc_state->gamma_lut ||
+	    (!topology.cwb_enabled && dpu_kms->catalog->dspp_count >= 4))
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1516,6 +1517,17 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	    (!clone_mode_requested && clone_mode_enabled))
 		new_crtc_state->mode_changed = true;
 
+	{
+		struct dpu_crtc_state *old_cstate =
+			to_dpu_crtc_state(old_crtc_state);
+
+		if (new_crtc_state->enable &&
+		    new_crtc_state->color_mgmt_changed &&
+		    (new_crtc_state->ctm || new_crtc_state->gamma_lut) &&
+		    (!old_cstate->num_mixers || !old_cstate->mixers[0].hw_dspp))
+			new_crtc_state->mode_changed = true;
+	}
+
 	return 0;
 }
 
@@ -1534,9 +1546,15 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
 
-	/* don't reallocate resources if only ACTIVE has beeen changed */
+	/*
+	 * Don't reallocate resources if only ACTIVE changed, and skip
+	 * reallocation on color_mgmt_changed when DSPPs are already assigned
+	 * so CTL/LM/PP assignments cannot drift from dpu_encoder.
+	 */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
-	    crtc_state->color_mgmt_changed) {
+	    (crtc_state->color_mgmt_changed &&
+	     (crtc_state->ctm || crtc_state->gamma_lut) &&
+	     (!cstate->num_mixers || !cstate->mixers[0].hw_dspp))) {
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;
