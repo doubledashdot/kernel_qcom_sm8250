@@ -273,8 +273,8 @@ static int iris_hfi_gen1_session_continue(struct iris_inst *inst, u32 plane)
 
 static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 {
-	struct hfi_session_empty_buffer_compressed_pkt com_ip_pkt;
-	struct hfi_session_empty_buffer_uncompressed_pkt uncom_ip_pkt;
+	struct hfi_session_empty_buffer_compressed_pkt com_ip_pkt = {0};
+	struct hfi_session_empty_buffer_uncompressed_pkt uncom_ip_pkt = {0};
 
 	if (inst->domain == DECODER) {
 		com_ip_pkt.shdr.hdr.size = sizeof(struct hfi_session_empty_buffer_compressed_pkt);
@@ -300,11 +300,11 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 		uncom_ip_pkt.time_stamp_hi = upper_32_bits(buf->timestamp);
 		uncom_ip_pkt.time_stamp_lo = lower_32_bits(buf->timestamp);
 		uncom_ip_pkt.view_id = 0;
-		uncom_ip_pkt.flags = buf->flags;
+		uncom_ip_pkt.flags = 0;
 		uncom_ip_pkt.mark_target = 0;
 		uncom_ip_pkt.mark_data = 0;
 		uncom_ip_pkt.offset = buf->data_offset;
-		uncom_ip_pkt.alloc_len = buf->buffer_size;
+		uncom_ip_pkt.alloc_len = ALIGN(buf->buffer_size, SZ_4K);
 		uncom_ip_pkt.filled_len = buf->data_size;
 		uncom_ip_pkt.input_tag = buf->index;
 		uncom_ip_pkt.packet_buffer = buf->device_addr;
@@ -483,6 +483,117 @@ static int iris_hfi_gen1_session_drain(struct iris_inst *inst, u32 plane)
 	return -EINVAL;
 }
 
+static u32 iris_hfi_gen1_h264_profile(u32 v4l2_pf)
+{
+	switch (v4l2_pf) {
+	case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
+		return HFI_H264_PROFILE_BASELINE;
+	case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
+		return HFI_H264_PROFILE_MAIN;
+	case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH:
+		return HFI_H264_PROFILE_HIGH;
+	case V4L2_MPEG_VIDEO_H264_PROFILE_STEREO_HIGH:
+		return HFI_H264_PROFILE_STEREO_HIGH;
+	case V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH:
+		return HFI_H264_PROFILE_MULTIVIEW_HIGH;
+	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
+		return HFI_H264_PROFILE_CONSTRAINED_BASE;
+	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH:
+		return HFI_H264_PROFILE_CONSTRAINED_HIGH;
+	default:
+		return HFI_H264_PROFILE_HIGH;
+	}
+}
+
+static u32 iris_hfi_gen1_h264_level(u32 v4l2_lvl)
+{
+	switch (v4l2_lvl) {
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_0:
+		return HFI_H264_LEVEL_1;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1B:
+		return HFI_H264_LEVEL_1b;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_1:
+		return HFI_H264_LEVEL_11;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_2:
+		return HFI_H264_LEVEL_12;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_3:
+		return HFI_H264_LEVEL_13;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_2_0:
+		return HFI_H264_LEVEL_2;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_2_1:
+		return HFI_H264_LEVEL_21;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_2_2:
+		return HFI_H264_LEVEL_22;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_3_0:
+		return HFI_H264_LEVEL_3;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_3_1:
+		return HFI_H264_LEVEL_31;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_3_2:
+		return HFI_H264_LEVEL_32;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_4_0:
+		return HFI_H264_LEVEL_4;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_4_1:
+		return HFI_H264_LEVEL_41;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_4_2:
+		return HFI_H264_LEVEL_42;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_5_0:
+		return HFI_H264_LEVEL_5;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_5_1:
+		return HFI_H264_LEVEL_51;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_5_2:
+	default:
+		return HFI_H264_LEVEL_52;
+	}
+}
+
+static u32 iris_hfi_gen1_hevc_profile(u32 v4l2_pf)
+{
+	switch (v4l2_pf) {
+	case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN:
+		return HFI_HEVC_PROFILE_MAIN;
+	case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10:
+		return HFI_HEVC_PROFILE_MAIN10;
+	case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE:
+		return HFI_HEVC_PROFILE_MAIN_STILL_PIC;
+	default:
+		return HFI_HEVC_PROFILE_MAIN;
+	}
+}
+
+static u32 iris_hfi_gen1_hevc_level(u32 v4l2_lvl)
+{
+	switch (v4l2_lvl) {
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_1:
+		return HFI_HEVC_LEVEL_1;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_2:
+		return HFI_HEVC_LEVEL_2;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1:
+		return HFI_HEVC_LEVEL_21;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_3:
+		return HFI_HEVC_LEVEL_3;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1:
+		return HFI_HEVC_LEVEL_31;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_4:
+		return HFI_HEVC_LEVEL_4;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1:
+		return HFI_HEVC_LEVEL_41;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_5:
+		return HFI_HEVC_LEVEL_5;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1:
+		return HFI_HEVC_LEVEL_51;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2:
+		return HFI_HEVC_LEVEL_52;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_6:
+		return HFI_HEVC_LEVEL_6;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1:
+		return HFI_HEVC_LEVEL_61;
+	case V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2:
+		return HFI_HEVC_LEVEL_62;
+	default:
+		return HFI_HEVC_LEVEL_51;
+	}
+}
+
 static int
 iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *packet,
 					  struct iris_inst *inst, u32 ptype, void *pdata)
@@ -594,15 +705,13 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 	case HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT: {
 		struct hfi_profile_level *in = pdata, *pl = prop_data;
 
-		pl->level = in->level;
-		pl->profile = in->profile;
-		if (pl->profile <= 0)
-			/* Profile not supported, falling back to high */
-			pl->profile = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH;
-
-		if (!pl->level)
-			/* Level not supported, falling back to 1 */
-			pl->level = 1;
+		if (inst->codec == V4L2_PIX_FMT_HEVC) {
+			pl->profile = iris_hfi_gen1_hevc_profile(in->profile);
+			pl->level = iris_hfi_gen1_hevc_level(in->level);
+		} else {
+			pl->profile = iris_hfi_gen1_h264_profile(in->profile);
+			pl->level = iris_hfi_gen1_h264_level(in->level);
+		}
 
 		packet->shdr.hdr.size += sizeof(*pl);
 		break;
@@ -803,6 +912,22 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
 	u32 ptype = HFI_PROPERTY_PARAM_FRAME_SIZE;
 	struct hfi_framesize fs;
 	int ret;
+
+	if (inst->domain == ENCODER) {
+		fs.buffer_type = HFI_BUFFER_INPUT;
+		fs.width = inst->crop.width;
+		fs.height = inst->crop.height;
+
+		ret = hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
+		if (ret)
+			return ret;
+
+		fs.buffer_type = HFI_BUFFER_OUTPUT;
+		fs.width = inst->crop.width;
+		fs.height = inst->crop.height;
+
+		return hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
+	}
 
 	if (!iris_drc_pending(inst) && !(inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)) {
 		fs.buffer_type = HFI_BUFFER_INPUT;
@@ -1036,9 +1161,6 @@ static int iris_hfi_gen1_set_frame_rate(struct iris_inst *inst, u32 plane)
 {
 	const u32 ptype = HFI_PROPERTY_CONFIG_FRAME_RATE;
 	struct hfi_framerate frate;
-
-	if (V4L2_TYPE_IS_OUTPUT(plane))
-		return 0;
 
 	frate.buffer_type = HFI_BUFFER_OUTPUT;
 	frate.framerate = inst->frame_rate << 16;

@@ -80,6 +80,9 @@ static u32 iris_yuv_buffer_size_nv12(struct iris_inst *inst)
 	y_plane = y_stride * y_scanlines;
 	uv_plane = uv_stride * uv_scanlines;
 
+	if (inst->domain == ENCODER)
+		return y_plane + uv_plane;
+
 	return ALIGN(y_plane + uv_plane, PIXELS_4K);
 }
 
