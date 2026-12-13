@@ -251,9 +251,14 @@ int rpmh_read(const struct device *dev, struct tcs_cmd *cmd)
 		return ret;
 
 	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
+	if (!ret) {
+		rpmh_rsc_abort_req(ctrlr_to_drv(get_rpmh_ctrlr(dev)),
+				   &rpm_msg.msg);
+		return -ETIMEDOUT;
+	}
 	cmd[0].data = rpm_msg.cmd[0].data;
 
-	return (ret > 0) ? 0 : -ETIMEDOUT;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(rpmh_read);
 
@@ -320,7 +325,12 @@ int rpmh_write(const struct device *dev, enum rpmh_state state,
 
 	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
 	WARN_ON(!ret);
-	return (ret > 0) ? 0 : -ETIMEDOUT;
+	if (!ret) {
+		rpmh_rsc_abort_req(ctrlr_to_drv(get_rpmh_ctrlr(dev)),
+				   &rpm_msg.msg);
+		return -ETIMEDOUT;
+	}
+	return 0;
 }
 EXPORT_SYMBOL_GPL(rpmh_write);
 
@@ -433,12 +443,12 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 	while (i--) {
 		time_left = wait_for_completion_timeout(&compls[i], time_left);
 		if (!time_left) {
-			/*
-			 * Better hope they never finish because they'll signal
-			 * the completion that we're going to free once
-			 * we've returned from this function.
-			 */
+			int j;
+
 			WARN_ON(1);
+			for (j = 0; j < count; j++)
+				rpmh_rsc_abort_req(ctrlr_to_drv(ctrlr),
+						   &rpm_msgs[j].msg);
 			ret = -ETIMEDOUT;
 			goto exit;
 		}
