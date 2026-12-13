@@ -20,8 +20,8 @@
 #include <media/v4l2-fwnode.h>
 
 #define IMX616_MCLK_FREQ_24MHZ		24000000
-#define IMX616_LINK_FREQ_1028MHZ	1028000000ULL
-#define IMX616_LINK_FREQ_1108MHZ	1108000000ULL
+#define IMX616_LINK_FREQ_514MHZ		514000000ULL
+#define IMX616_LINK_FREQ_554MHZ		554000000ULL
 #define IMX616_DATA_LANES		4
 #define IMX616_BITS_PER_SAMPLE		10
 
@@ -69,13 +69,13 @@
 #define to_imx616(_sd) container_of_const(_sd, struct imx616, sd)
 
 enum {
-	IMX616_LINK_FREQ_1028MHZ_IDX,
-	IMX616_LINK_FREQ_1108MHZ_IDX,
+	IMX616_LINK_FREQ_514MHZ_IDX,
+	IMX616_LINK_FREQ_554MHZ_IDX,
 };
 
 static const s64 imx616_link_freq_menu[] = {
-	[IMX616_LINK_FREQ_1028MHZ_IDX] = IMX616_LINK_FREQ_1028MHZ,
-	[IMX616_LINK_FREQ_1108MHZ_IDX] = IMX616_LINK_FREQ_1108MHZ,
+	[IMX616_LINK_FREQ_514MHZ_IDX] = IMX616_LINK_FREQ_514MHZ,
+	[IMX616_LINK_FREQ_554MHZ_IDX] = IMX616_LINK_FREQ_554MHZ,
 };
 
 static const u32 imx616_mbus_formats[] = {
@@ -910,11 +910,11 @@ static const struct cci_reg_sequence imx616_3264x2448_regs[] = {
 	{ CCI_REG8(0x034e), 0x09 },
 	{ CCI_REG8(0x034f), 0x90 },
 	{ CCI_REG8(0x0301), 0x05 },
-	{ CCI_REG8(0x0303), 0x02 },
+	{ CCI_REG8(0x0303), 0x04 },
 	{ CCI_REG8(0x0305), 0x04 },
 	{ CCI_REG8(0x0306), 0x00 },
 	{ CCI_REG8(0x0307), 0xed },
-	{ CCI_REG8(0x030b), 0x01 },
+	{ CCI_REG8(0x030b), 0x02 },
 	{ CCI_REG8(0x030d), 0x03 },
 	{ CCI_REG8(0x030e), 0x01 },
 	{ CCI_REG8(0x030f), 0x01 },
@@ -1008,11 +1008,11 @@ static const struct cci_reg_sequence imx616_3264x1836_regs[] = {
 	{ CCI_REG8(0x034e), 0x07 },
 	{ CCI_REG8(0x034f), 0x2c },
 	{ CCI_REG8(0x0301), 0x05 },
-	{ CCI_REG8(0x0303), 0x02 },
+	{ CCI_REG8(0x0303), 0x04 },
 	{ CCI_REG8(0x0305), 0x04 },
 	{ CCI_REG8(0x0306), 0x00 },
 	{ CCI_REG8(0x0307), 0xed },
-	{ CCI_REG8(0x030b), 0x01 },
+	{ CCI_REG8(0x030b), 0x02 },
 	{ CCI_REG8(0x030d), 0x03 },
 	{ CCI_REG8(0x030e), 0x01 },
 	{ CCI_REG8(0x030f), 0x01 },
@@ -1110,7 +1110,7 @@ static const struct cci_reg_sequence imx616_1632x1224_regs[] = {
 	{ CCI_REG8(0x0305), 0x04 },
 	{ CCI_REG8(0x0306), 0x01 },
 	{ CCI_REG8(0x0307), 0x22 },
-	{ CCI_REG8(0x030b), 0x01 },
+	{ CCI_REG8(0x030b), 0x02 },
 	{ CCI_REG8(0x030d), 0x03 },
 	{ CCI_REG8(0x030e), 0x01 },
 	{ CCI_REG8(0x030f), 0x01 },
@@ -1208,11 +1208,11 @@ static const struct cci_reg_sequence imx616_6528x4896_regs[] = {
 	{ CCI_REG8(0x034e), 0x13 },
 	{ CCI_REG8(0x034f), 0x20 },
 	{ CCI_REG8(0x0301), 0x05 },
-	{ CCI_REG8(0x0303), 0x02 },
+	{ CCI_REG8(0x0303), 0x04 },
 	{ CCI_REG8(0x0305), 0x04 },
 	{ CCI_REG8(0x0306), 0x01 },
 	{ CCI_REG8(0x0307), 0x68 },
-	{ CCI_REG8(0x030b), 0x01 },
+	{ CCI_REG8(0x030b), 0x02 },
 	{ CCI_REG8(0x030d), 0x03 },
 	{ CCI_REG8(0x030e), 0x01 },
 	{ CCI_REG8(0x030f), 0x15 },
@@ -1273,7 +1273,7 @@ static const struct imx616_mode imx616_supported_modes[] = {
 		.llp = 7536,
 		.fll = 2514,
 		.exposure_def = 2466,
-		.link_freq_idx = IMX616_LINK_FREQ_1028MHZ_IDX,
+		.link_freq_idx = IMX616_LINK_FREQ_514MHZ_IDX,
 		.crop = { 16, 16, 6528, 4896 },
 		.reg_list = {
 			.regs = imx616_3264x2448_regs,
@@ -1286,7 +1286,7 @@ static const struct imx616_mode imx616_supported_modes[] = {
 		.llp = 3768,
 		.fll = 2514,
 		.exposure_def = 2466,
-		.link_freq_idx = IMX616_LINK_FREQ_1028MHZ_IDX,
+		.link_freq_idx = IMX616_LINK_FREQ_514MHZ_IDX,
 		.crop = { 16, 628, 6528, 3672 },
 		.reg_list = {
 			.regs = imx616_3264x1836_regs,
@@ -1299,7 +1299,7 @@ static const struct imx616_mode imx616_supported_modes[] = {
 		.llp = 2248,
 		.fll = 1290,
 		.exposure_def = 1242,
-		.link_freq_idx = IMX616_LINK_FREQ_1028MHZ_IDX,
+		.link_freq_idx = IMX616_LINK_FREQ_514MHZ_IDX,
 		.crop = { 16, 16, 6528, 4896 },
 		.reg_list = {
 			.regs = imx616_1632x1224_regs,
@@ -1312,7 +1312,7 @@ static const struct imx616_mode imx616_supported_modes[] = {
 		.llp = 7192,
 		.fll = 5005,
 		.exposure_def = 4957,
-		.link_freq_idx = IMX616_LINK_FREQ_1108MHZ_IDX,
+		.link_freq_idx = IMX616_LINK_FREQ_554MHZ_IDX,
 		.crop = { 16, 16, 6528, 4896 },
 		.reg_list = {
 			.regs = imx616_6528x4896_regs,
