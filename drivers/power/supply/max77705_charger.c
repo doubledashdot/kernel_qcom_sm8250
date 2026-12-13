@@ -636,7 +636,10 @@ static int max77705_otg_vbus_enable(struct regulator_dev *rdev)
 	int ret;
 
 	mutex_lock(&chg->mode_lock);
-	ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 0);
+	ret = regmap_field_write(chg->rfield[MAX77705_CHGPROT],
+				 MAX77705_CHGPROT_UNLOCKED);
+	if (!ret)
+		ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 0);
 	if (!ret)
 		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
 					 MAX77705_OTG_CTRL | MAX77705_BUCK_MASK);
@@ -654,8 +657,11 @@ static int max77705_otg_vbus_disable(struct regulator_dev *rdev)
 	int ret;
 
 	mutex_lock(&chg->mode_lock);
-	ret = regmap_field_write(chg->rfield[MAX77705_MODE],
-				 MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
+	ret = regmap_field_write(chg->rfield[MAX77705_CHGPROT],
+				 MAX77705_CHGPROT_UNLOCKED);
+	if (!ret)
+		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
+					 MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
 	if (!ret)
 		ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 1);
 	if (!ret)
