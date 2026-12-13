@@ -386,10 +386,19 @@ msm_gem_vma_new(struct drm_gpuvm *gpuvm, struct drm_gem_object *obj,
 		return ERR_PTR(-ENOMEM);
 
 	if (vm->managed) {
+		u64 alloc_size = obj->size;
+
 		BUG_ON(offset != 0);
 		BUG_ON(!obj);  /* NULL mappings not valid for kernel managed VM */
+		/*
+		 * Reserve an extra trailing page for display IOMMUs so they
+		 * can map a read-only guard page for SSPP/cursor end-of-surface
+		 * overfetch without breaking fixed-range GPU/GMU allocations.
+		 */
+		if (vm->mmu && vm->mmu->guard_page)
+			alloc_size += MSM_DISP_GUARD_SIZE;
 		ret = drm_mm_insert_node_in_range(&vm->mm, &vma->node,
-						obj->size, PAGE_SIZE, 0,
+						alloc_size, PAGE_SIZE, 0,
 						range_start, range_end, 0);
 
 		if (ret)

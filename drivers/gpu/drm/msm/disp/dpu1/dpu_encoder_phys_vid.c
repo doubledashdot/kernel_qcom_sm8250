@@ -535,8 +535,21 @@ static int dpu_encoder_phys_vid_wait_for_commit_done(
 	struct dpu_hw_ctl *hw_ctl = phys_enc->hw_ctl;
 	int ret;
 
-	if (!hw_ctl)
+	if (!hw_ctl || phys_enc->enable_state == DPU_ENC_DISABLED)
 		return 0;
+
+	/*
+	 * Active CTL_FLUSH on SM8250 video mode can clear before VSYNC; wait for
+	 * the VSYNC IRQ to drop pending_kickoff_cnt before cleanup_planes
+	 * unmaps the previous scanout framebuffer.
+	 */
+	ret = dpu_encoder_phys_vid_wait_for_tx_complete(phys_enc);
+	if (ret == -ETIMEDOUT) {
+		atomic_set(&phys_enc->pending_kickoff_cnt, 0);
+		return ret;
+	}
+	if (ret && ret != -EWOULDBLOCK)
+		return ret;
 
 	ret = wait_event_timeout(phys_enc->pending_kickoff_wq,
 		(hw_ctl->ops.get_flush_register(hw_ctl) == 0),
@@ -545,6 +558,9 @@ static int dpu_encoder_phys_vid_wait_for_commit_done(
 		DPU_ERROR("vblank timeout: %x\n", hw_ctl->ops.get_flush_register(hw_ctl));
 		return -ETIMEDOUT;
 	}
+
+	/* Allow in-flight VBIF/AXI bursts on old scanout FBs to drain before cleanup_planes unmaps IOVA. */
+	usleep_range(250, 350);
 
 	return 0;
 }
