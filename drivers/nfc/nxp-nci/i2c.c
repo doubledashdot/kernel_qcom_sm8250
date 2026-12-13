@@ -16,17 +16,27 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/ioctl.h>
 #include <linux/irq.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/nfc.h>
 #include <linux/gpio/consumer.h>
+#include <linux/poll.h>
+#include <linux/skbuff.h>
+#include <linux/uaccess.h>
 #include <linux/unaligned.h>
+#include <linux/wait.h>
 
 #include <net/nfc/nfc.h>
 
 #include "nxp-nci.h"
 
 #define NXP_NCI_I2C_DRIVER_NAME	"nxp-nci_i2c"
+#define NXP_NCI_RAW_NAME	"nxp-nci"
+#define NXP_NCI_RAW_MAX_FRAME	512
+#define NXP_NCI_RAW_MAX_QUEUE	64
+#define NXP_NCI_IOC_POWER_CYCLE	_IO('N', 1)
 
 #define NXP_NCI_I2C_MAX_PAYLOAD	32
 
@@ -37,16 +47,42 @@ struct nxp_nci_i2c_phy {
 	struct gpio_desc *gpiod_en;
 	struct gpio_desc *gpiod_fw;
 
+	struct miscdevice raw_miscdev;
+	struct sk_buff_head rx_queue;
+	wait_queue_head_t rx_wait;
+	bool raw_open;
+
 	int hard_fault; /*
 			 * < 0 if hardware error occurred (e.g. i2c err)
 			 * and prevents normal operation.
 			 */
 };
 
+static void nxp_nci_i2c_raw_power_on(struct nxp_nci_i2c_phy *phy)
+{
+	gpiod_set_value_cansleep(phy->gpiod_fw, 0);
+	gpiod_set_value_cansleep(phy->gpiod_en, 0);
+	usleep_range(10000, 15000);
+	gpiod_set_value_cansleep(phy->gpiod_en, 1);
+	usleep_range(10000, 15000);
+	phy->hard_fault = 0;
+}
+
+static void nxp_nci_i2c_raw_power_off(struct nxp_nci_i2c_phy *phy)
+{
+	gpiod_set_value_cansleep(phy->gpiod_fw, 0);
+	gpiod_set_value_cansleep(phy->gpiod_en, 0);
+	usleep_range(10000, 15000);
+	phy->hard_fault = 0;
+}
+
 static int nxp_nci_i2c_set_mode(void *phy_id,
 				    enum nxp_nci_mode mode)
 {
 	struct nxp_nci_i2c_phy *phy = (struct nxp_nci_i2c_phy *) phy_id;
+
+	if (READ_ONCE(phy->raw_open))
+		return 0;
 
 	gpiod_set_value_cansleep(phy->gpiod_fw, (mode == NXP_NCI_MODE_FW) ? 1 : 0);
 	gpiod_set_value_cansleep(phy->gpiod_en, (mode != NXP_NCI_MODE_COLD) ? 1 : 0);
@@ -227,6 +263,8 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 	}
 
 	if (r == -EREMOTEIO) {
+		if (phy->raw_open)
+			goto exit_irq_handled;
 		phy->hard_fault = r;
 		if (info->mode == NXP_NCI_MODE_FW)
 			nxp_nci_fw_recv_frame(phy->ndev, NULL);
@@ -241,6 +279,14 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 	}
 	if (r < 0) {
 		nfc_err(&client->dev, "Read failed with error %d\n", r);
+		goto exit_irq_handled;
+	}
+
+	if (phy->raw_open) {
+		if (skb_queue_len(&phy->rx_queue) >= NXP_NCI_RAW_MAX_QUEUE)
+			kfree_skb(skb_dequeue(&phy->rx_queue));
+		skb_queue_tail(&phy->rx_queue, skb);
+		wake_up_interruptible(&phy->rx_wait);
 		goto exit_irq_handled;
 	}
 
@@ -262,6 +308,185 @@ exit_irq_none:
 	WARN_ON_ONCE(1);
 	return IRQ_NONE;
 }
+
+static int nxp_nci_i2c_raw_open(struct inode *inode, struct file *filp)
+{
+	struct nxp_nci_i2c_phy *phy = container_of(filp->private_data,
+						   struct nxp_nci_i2c_phy,
+						   raw_miscdev);
+	struct nxp_nci_info *info = nci_get_drvdata(phy->ndev);
+
+	if (!info)
+		return -ENODEV;
+
+	mutex_lock(&info->info_lock);
+	if (phy->raw_open || info->mode != NXP_NCI_MODE_COLD) {
+		mutex_unlock(&info->info_lock);
+		return -EBUSY;
+	}
+
+	skb_queue_purge(&phy->rx_queue);
+	WRITE_ONCE(phy->raw_open, true);
+	info->mode = NXP_NCI_MODE_NCI;
+	nxp_nci_i2c_raw_power_on(phy);
+	mutex_unlock(&info->info_lock);
+
+	filp->private_data = phy;
+	return 0;
+}
+
+static int nxp_nci_i2c_raw_release(struct inode *inode, struct file *filp)
+{
+	struct nxp_nci_i2c_phy *phy = filp->private_data;
+	struct nxp_nci_info *info = nci_get_drvdata(phy->ndev);
+
+	if (info) {
+		mutex_lock(&info->info_lock);
+		WRITE_ONCE(phy->raw_open, false);
+		info->mode = NXP_NCI_MODE_COLD;
+		nxp_nci_i2c_raw_power_off(phy);
+		mutex_unlock(&info->info_lock);
+	} else {
+		WRITE_ONCE(phy->raw_open, false);
+		nxp_nci_i2c_raw_power_off(phy);
+	}
+
+	skb_queue_purge(&phy->rx_queue);
+	wake_up_interruptible_all(&phy->rx_wait);
+	return 0;
+}
+
+static ssize_t nxp_nci_i2c_raw_read(struct file *filp, char __user *buf,
+				    size_t count, loff_t *ppos)
+{
+	struct nxp_nci_i2c_phy *phy = filp->private_data;
+	struct sk_buff *skb;
+	size_t len;
+	int ret;
+
+	for (;;) {
+		skb = skb_dequeue(&phy->rx_queue);
+		if (skb)
+			break;
+
+		if (!READ_ONCE(phy->raw_open))
+			return 0;
+
+		if (filp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		ret = wait_event_interruptible(phy->rx_wait,
+					       !skb_queue_empty(&phy->rx_queue) ||
+					       !READ_ONCE(phy->raw_open));
+		if (ret)
+			return ret;
+	}
+
+	len = skb->len;
+	if (count < len) {
+		skb_queue_head(&phy->rx_queue, skb);
+		return -EMSGSIZE;
+	}
+
+	if (copy_to_user(buf, skb->data, len)) {
+		kfree_skb(skb);
+		return -EFAULT;
+	}
+
+	kfree_skb(skb);
+	return len;
+}
+
+static ssize_t nxp_nci_i2c_raw_write(struct file *filp, const char __user *buf,
+				     size_t count, loff_t *ppos)
+{
+	struct nxp_nci_i2c_phy *phy = filp->private_data;
+	struct nxp_nci_info *info = nci_get_drvdata(phy->ndev);
+	u8 kbuf[NXP_NCI_RAW_MAX_FRAME];
+	int ret;
+
+	if (count == 0 || count > sizeof(kbuf))
+		return -EINVAL;
+
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+
+	if (!info)
+		return -ENODEV;
+
+	mutex_lock(&info->info_lock);
+	if (!phy->raw_open || info->mode != NXP_NCI_MODE_NCI) {
+		mutex_unlock(&info->info_lock);
+		return -ENODEV;
+	}
+
+	ret = i2c_master_send(phy->i2c_dev, kbuf, count);
+	if (ret < 0) {
+		usleep_range(10000, 15000);
+		ret = i2c_master_send(phy->i2c_dev, kbuf, count);
+	}
+	mutex_unlock(&info->info_lock);
+
+	if (ret < 0)
+		return ret;
+
+	if ((size_t)ret != count)
+		return -EREMOTEIO;
+
+	return ret;
+}
+
+static __poll_t nxp_nci_i2c_raw_poll(struct file *filp, poll_table *wait)
+{
+	struct nxp_nci_i2c_phy *phy = filp->private_data;
+	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
+
+	poll_wait(filp, &phy->rx_wait, wait);
+
+	if (!skb_queue_empty(&phy->rx_queue))
+		mask |= EPOLLIN | EPOLLRDNORM;
+
+	if (!READ_ONCE(phy->raw_open))
+		mask |= EPOLLHUP;
+
+	return mask;
+}
+
+static long nxp_nci_i2c_raw_ioctl(struct file *filp, unsigned int cmd,
+				  unsigned long arg)
+{
+	struct nxp_nci_i2c_phy *phy = filp->private_data;
+	struct nxp_nci_info *info = nci_get_drvdata(phy->ndev);
+
+	if (cmd != NXP_NCI_IOC_POWER_CYCLE)
+		return -ENOTTY;
+
+	if (!info)
+		return -ENODEV;
+
+	mutex_lock(&info->info_lock);
+	if (!phy->raw_open) {
+		mutex_unlock(&info->info_lock);
+		return -ENODEV;
+	}
+
+	nxp_nci_i2c_raw_power_off(phy);
+	skb_queue_purge(&phy->rx_queue);
+	nxp_nci_i2c_raw_power_on(phy);
+	mutex_unlock(&info->info_lock);
+
+	return 0;
+}
+
+static const struct file_operations nxp_nci_i2c_raw_fops = {
+	.owner = THIS_MODULE,
+	.open = nxp_nci_i2c_raw_open,
+	.release = nxp_nci_i2c_raw_release,
+	.read = nxp_nci_i2c_raw_read,
+	.write = nxp_nci_i2c_raw_write,
+	.poll = nxp_nci_i2c_raw_poll,
+	.unlocked_ioctl = nxp_nci_i2c_raw_ioctl,
+};
 
 static const struct acpi_gpio_params firmware_gpios = { 1, 0, false };
 static const struct acpi_gpio_params enable_gpios = { 2, 0, false };
@@ -290,6 +515,8 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 
 	phy->i2c_dev = client;
 	i2c_set_clientdata(client, phy);
+	skb_queue_head_init(&phy->rx_queue);
+	init_waitqueue_head(&phy->rx_wait);
 
 	r = devm_acpi_dev_add_driver_gpios(dev, acpi_nxp_nci_gpios);
 	if (r)
@@ -297,14 +524,53 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 
 	phy->gpiod_en = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
 	if (IS_ERR(phy->gpiod_en)) {
+		if (PTR_ERR(phy->gpiod_en) == -EBUSY ||
+		    PTR_ERR(phy->gpiod_en) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		nfc_err(dev, "Failed to get EN gpio\n");
 		return PTR_ERR(phy->gpiod_en);
 	}
 
 	phy->gpiod_fw = devm_gpiod_get_optional(dev, "firmware", GPIOD_OUT_LOW);
 	if (IS_ERR(phy->gpiod_fw)) {
+		if (PTR_ERR(phy->gpiod_fw) == -EBUSY ||
+		    PTR_ERR(phy->gpiod_fw) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		nfc_err(dev, "Failed to get FW gpio\n");
 		return PTR_ERR(phy->gpiod_fw);
+	}
+
+	/*
+	 * Probe physical presence before reserving NCI/misc resources so boards
+	 * with a Samsung S3FWRN5 at 0x27 can share the EN/FW/IRQ GPIOs cleanly.
+	 * NXP NCI controllers NACK I2C reads when IRQ is low, so pulse VEN and
+	 * send NCI CORE_RESET_CMD instead.
+	 */
+	gpiod_set_value_cansleep(phy->gpiod_fw, 0);
+	gpiod_set_value_cansleep(phy->gpiod_en, 1);
+	usleep_range(4900, 5000);
+	gpiod_set_value_cansleep(phy->gpiod_en, 0);
+	usleep_range(14900, 15000);
+	gpiod_set_value_cansleep(phy->gpiod_en, 1);
+	usleep_range(10000, 15000);
+	{
+		static const u8 core_reset_cmd[4] = { 0x20, 0x00, 0x01, 0x01 };
+		int tries;
+
+		for (tries = 0; tries < 3; tries++) {
+			r = i2c_master_send(client, core_reset_cmd,
+					    sizeof(core_reset_cmd));
+			if (r == sizeof(core_reset_cmd))
+				break;
+			usleep_range(10000, 15000);
+		}
+	}
+	gpiod_set_value_cansleep(phy->gpiod_en, 0);
+	gpiod_set_value_cansleep(phy->gpiod_fw, 0);
+	if (r < 0) {
+		dev_info(dev, "No NXP NCI controller at 0x%02x (%d)\n",
+			 client->addr, r);
+		return -ENODEV;
 	}
 
 	r = nxp_nci_probe(phy, &client->dev, &i2c_phy_ops,
@@ -336,6 +602,18 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 	if (r < 0) {
 		nfc_err(&client->dev, "Unable to register IRQ handler\n");
 		nxp_nci_remove(phy->ndev);
+		return r;
+	}
+
+	phy->raw_miscdev.minor = MISC_DYNAMIC_MINOR;
+	phy->raw_miscdev.name = NXP_NCI_RAW_NAME;
+	phy->raw_miscdev.fops = &nxp_nci_i2c_raw_fops;
+	phy->raw_miscdev.parent = &client->dev;
+
+	r = misc_register(&phy->raw_miscdev);
+	if (r) {
+		free_irq(client->irq, phy);
+		nxp_nci_remove(phy->ndev);
 	}
 
 	return r;
@@ -344,6 +622,20 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 static void nxp_nci_i2c_remove(struct i2c_client *client)
 {
 	struct nxp_nci_i2c_phy *phy = i2c_get_clientdata(client);
+	struct nxp_nci_info *info = nci_get_drvdata(phy->ndev);
+
+	misc_deregister(&phy->raw_miscdev);
+
+	if (info) {
+		mutex_lock(&info->info_lock);
+		WRITE_ONCE(phy->raw_open, false);
+		mutex_unlock(&info->info_lock);
+	} else {
+		WRITE_ONCE(phy->raw_open, false);
+	}
+
+	skb_queue_purge(&phy->rx_queue);
+	wake_up_interruptible_all(&phy->rx_wait);
 
 	nxp_nci_remove(phy->ndev);
 	free_irq(client->irq, phy);
