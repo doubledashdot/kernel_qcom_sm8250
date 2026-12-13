@@ -27,6 +27,7 @@ struct msm_iommu {
 	struct mutex init_lock;  /* protects pagetables counter and prr_page */
 	int pagetables;
 	struct page *prr_page;
+	struct page *guard_page;
 
 	struct kmem_cache *pt_cache;
 };
@@ -720,14 +721,68 @@ static void msm_iommu_destroy(struct msm_mmu *mmu)
 {
 	struct msm_iommu *iommu = to_msm_iommu(mmu);
 	iommu_domain_free(iommu->domain);
+	if (iommu->guard_page)
+		__free_page(iommu->guard_page);
 	kmem_cache_destroy(iommu->pt_cache);
 	kfree(iommu);
+}
+
+static int msm_iommu_disp_map(struct msm_mmu *mmu, uint64_t iova,
+			      struct sg_table *sgt, size_t off, size_t len,
+			      int prot)
+{
+	struct msm_iommu *iommu = to_msm_iommu(mmu);
+	phys_addr_t guard_phys;
+	uint64_t guard_iova;
+	size_t g_off;
+	int ret;
+
+	ret = msm_iommu_map(mmu, iova, sgt, off, len, prot);
+	if (ret || !iommu->guard_page)
+		return ret;
+
+	guard_phys = page_to_phys(iommu->guard_page);
+	guard_iova = iova + len;
+	if (guard_iova & BIT_ULL(48))
+		guard_iova |= GENMASK_ULL(63, 49);
+
+	for (g_off = 0; g_off < MSM_DISP_GUARD_SIZE; g_off += PAGE_SIZE) {
+		ret = iommu_map(iommu->domain, guard_iova + g_off,
+				guard_phys, PAGE_SIZE, IOMMU_READ, GFP_KERNEL);
+		if (ret) {
+			if (g_off)
+				msm_iommu_unmap(mmu, iova + len, g_off);
+			msm_iommu_unmap(mmu, iova, len);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static int msm_iommu_disp_unmap(struct msm_mmu *mmu, uint64_t iova, size_t len)
+{
+	struct msm_iommu *iommu = to_msm_iommu(mmu);
+
+	msm_iommu_unmap(mmu, iova, len);
+	if (iommu->guard_page)
+		msm_iommu_unmap(mmu, iova + len, MSM_DISP_GUARD_SIZE);
+
+	return 0;
 }
 
 static const struct msm_mmu_funcs funcs = {
 		.detach = msm_iommu_detach,
 		.map = msm_iommu_map,
 		.unmap = msm_iommu_unmap,
+		.destroy = msm_iommu_destroy,
+		.set_stall = msm_iommu_set_stall,
+};
+
+static const struct msm_mmu_funcs disp_funcs = {
+		.detach = msm_iommu_detach,
+		.map = msm_iommu_disp_map,
+		.unmap = msm_iommu_disp_unmap,
 		.destroy = msm_iommu_destroy,
 		.set_stall = msm_iommu_set_stall,
 };
@@ -791,6 +846,11 @@ struct msm_mmu *msm_iommu_disp_new(struct device *dev, unsigned long quirks)
 		return mmu;
 
 	iommu = to_msm_iommu(mmu);
+	iommu->guard_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (iommu->guard_page) {
+		iommu->base.funcs = &disp_funcs;
+		iommu->base.guard_page = true;
+	}
 	iommu_set_fault_handler(iommu->domain, msm_disp_fault_handler, iommu);
 
 	return mmu;

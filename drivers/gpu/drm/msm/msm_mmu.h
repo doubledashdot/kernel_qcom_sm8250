@@ -50,12 +50,15 @@ struct msm_mmu_prealloc {
 	void **pages;
 };
 
+#define MSM_DISP_GUARD_SIZE (16 * PAGE_SIZE)
+
 struct msm_mmu {
 	const struct msm_mmu_funcs *funcs;
 	struct device *dev;
 	int (*handler)(void *arg, unsigned long iova, int flags, void *data);
 	void *arg;
 	enum msm_mmu_type type;
+	bool guard_page;
 
 	/**
 	 * @prealloc: pre-allocated pages for pgtable
