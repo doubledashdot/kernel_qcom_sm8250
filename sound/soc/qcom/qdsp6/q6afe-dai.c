@@ -270,14 +270,18 @@ static int q6tdm_hw_params(struct snd_pcm_substream *substream,
 			   struct snd_soc_dai *dai)
 {
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
+	const struct q6afe_dai_priv_data *priv = &dai_data->priv[dai->id];
 	struct q6afe_tdm_cfg *tdm = &dai_data->port_config[dai->id].tdm;
 
 	tdm->bit_width = params_width(params);
 	tdm->sample_rate = params_rate(params);
 	tdm->num_channels = params_channels(params);
-	tdm->data_align_type = dai_data->priv[dai->id].data_align;
-	tdm->sync_src = dai_data->priv[dai->id].sync_src;
-	tdm->sync_mode = dai_data->priv[dai->id].sync_mode;
+	tdm->data_align_type = priv->data_align;
+	tdm->sync_src = priv->sync_src;
+	tdm->sync_mode = priv->sync_mode;
+	tdm->data_out_enable = priv->data_out_enable;
+	tdm->invert_sync = priv->invert_sync;
+	tdm->data_delay = priv->data_delay;
 
 	return 0;
 }
