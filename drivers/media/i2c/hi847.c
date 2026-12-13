@@ -2,10 +2,12 @@
 // Copyright (c) 2022 Intel Corporation.
 
 #include <linux/acpi.h>
+#include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/math.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
@@ -26,6 +28,8 @@
 #define HI847_MCLK			19200000
 #define HI847_DATA_LANES		4
 #define HI847_RGB_DEPTH			10
+#define HI847_NATIVE_WIDTH		3264U
+#define HI847_NATIVE_HEIGHT		2448U
 
 #define HI847_REG_CHIP_ID		0x0716
 #define HI847_CHIP_ID			0x0847
@@ -2143,13 +2147,21 @@ static const struct hi847_link_freq_config link_freq_configs[] = {
 	}
 };
 
+/*
+ * Register 0x0206 (0x033C = 828) counts 72 MHz internal SCLKs (11.50 us/line).
+ * Express llp at each mode's MIPI pixel rate (828 * pixel_rate / 72 MHz) so
+ * HBLANK stays non-negative and libcamera's line duration matches 30/60 fps.
+ */
+#define HI847_LLP_PIXEL_CLK_400M	3680
+#define HI847_LLP_PIXEL_CLK_200M	1840
+
 static const struct hi847_mode supported_modes[] = {
 	{
 		.width = 3264,
 		.height = 2448,
 		.fll_def = HI847_FLL_30FPS,
 		.fll_min = HI847_FLL_30FPS_MIN,
-		.llp = 0x033C,
+		.llp = HI847_LLP_PIXEL_CLK_400M,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_3264x2448_regs),
 			.regs = mode_3264x2448_regs,
@@ -2161,7 +2173,7 @@ static const struct hi847_mode supported_modes[] = {
 		.height = 1224,
 		.fll_def = HI847_FLL_60FPS,
 		.fll_min = HI847_FLL_60FPS_MIN,
-		.llp = 0x033C,
+		.llp = HI847_LLP_PIXEL_CLK_200M,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_1632x1224_regs),
 			.regs = mode_1632x1224_regs,
@@ -2188,6 +2200,7 @@ struct hi847 {
 	struct clk *clk;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(hi847_supply_names)];
+	u32 link_freq_bitmap;
 
 	struct v4l2_subdev sd;
 	struct media_pad pad;
@@ -2216,6 +2229,23 @@ static u64 to_pixel_rate(u32 f_index)
 	do_div(pixel_rate, HI847_RGB_DEPTH);
 
 	return pixel_rate;
+}
+
+static bool hi847_mode_supported(struct hi847 *hi847,
+				 const struct hi847_mode *mode)
+{
+	return !!(hi847->link_freq_bitmap & BIT(mode->link_freq_index));
+}
+
+static const struct hi847_mode *hi847_default_mode(struct hi847 *hi847)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(supported_modes); i++)
+		if (hi847_mode_supported(hi847, &supported_modes[i]))
+			return &supported_modes[i];
+
+	return &supported_modes[0];
 }
 
 static int hi847_read_reg(struct hi847 *hi847, u16 reg, u16 len, u32 *val)
@@ -2512,7 +2542,8 @@ static int hi847_init_controls(struct hi847 *hi847)
 	hi847->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &hi847_ctrl_ops,
 						  V4L2_CID_LINK_FREQ,
 					ARRAY_SIZE(link_freq_menu_items) - 1,
-					0, link_freq_menu_items);
+					hi847->cur_mode->link_freq_index,
+					link_freq_menu_items);
 	if (hi847->link_freq)
 		hi847->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
@@ -2521,7 +2552,7 @@ static int hi847_init_controls(struct hi847 *hi847)
 			     V4L2_CID_PIXEL_RATE, 0,
 			     to_pixel_rate(HI847_LINK_FREQ_400MHZ_INDEX),
 			     1,
-			     to_pixel_rate(HI847_LINK_FREQ_400MHZ_INDEX));
+			     to_pixel_rate(hi847->cur_mode->link_freq_index));
 	hi847->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &hi847_ctrl_ops,
 					  V4L2_CID_VBLANK,
 					  hi847->cur_mode->fll_min -
@@ -2680,13 +2711,28 @@ static int hi847_set_format(struct v4l2_subdev *sd,
 			    struct v4l2_subdev_format *fmt)
 {
 	struct hi847 *hi847 = to_hi847(sd);
-	const struct hi847_mode *mode;
+	const struct hi847_mode *mode = NULL;
 	s32 vblank_def, h_blank;
+	unsigned int i;
+	s64 best_dist = -1;
 
-	mode = v4l2_find_nearest_size(supported_modes,
-				      ARRAY_SIZE(supported_modes), width,
-				      height, fmt->format.width,
-				      fmt->format.height);
+	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+		const struct hi847_mode *m = &supported_modes[i];
+		s64 dist;
+
+		if (!hi847_mode_supported(hi847, m))
+			continue;
+
+		dist = abs((s32)m->width - (s32)fmt->format.width) +
+		       abs((s32)m->height - (s32)fmt->format.height);
+		if (best_dist < 0 || dist < best_dist) {
+			best_dist = dist;
+			mode = m;
+		}
+	}
+
+	if (!mode)
+		return -EINVAL;
 
 	mutex_lock(&hi847->mutex);
 	hi847_assign_pad_format(mode, &fmt->format);
@@ -2748,19 +2794,50 @@ static int hi847_enum_mbus_code(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int hi847_get_selection(struct v4l2_subdev *sd,
+			       const struct v4l2_subdev_client_info *ci,
+			       struct v4l2_subdev_state *sd_state,
+			       struct v4l2_subdev_selection *sel)
+{
+	switch (sel->target) {
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP:
+		sel->r.top = 0;
+		sel->r.left = 0;
+		sel->r.width = HI847_NATIVE_WIDTH;
+		sel->r.height = HI847_NATIVE_HEIGHT;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
 static int hi847_enum_frame_size(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *sd_state,
 				 struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index >= ARRAY_SIZE(supported_modes))
-		return -EINVAL;
+	struct hi847 *hi847 = to_hi847(sd);
+	unsigned int i, count = 0;
 
 	if (fse->code != MEDIA_BUS_FMT_SGRBG10_1X10)
 		return -EINVAL;
 
-	fse->min_width = supported_modes[fse->index].width;
+	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+		if (!hi847_mode_supported(hi847, &supported_modes[i]))
+			continue;
+		if (count == fse->index)
+			break;
+		count++;
+	}
+
+	if (i == ARRAY_SIZE(supported_modes))
+		return -EINVAL;
+
+	fse->min_width = supported_modes[i].width;
 	fse->max_width = fse->min_width;
-	fse->min_height = supported_modes[fse->index].height;
+	fse->min_height = supported_modes[i].height;
 	fse->max_height = fse->min_height;
 
 	return 0;
@@ -2771,7 +2848,7 @@ static int hi847_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	struct hi847 *hi847 = to_hi847(sd);
 
 	mutex_lock(&hi847->mutex);
-	hi847_assign_pad_format(&supported_modes[0],
+	hi847_assign_pad_format(hi847_default_mode(hi847),
 				v4l2_subdev_state_get_format(fh->state, 0));
 	mutex_unlock(&hi847->mutex);
 
@@ -2785,6 +2862,7 @@ static const struct v4l2_subdev_video_ops hi847_video_ops = {
 static const struct v4l2_subdev_pad_ops hi847_pad_ops = {
 	.set_fmt = hi847_set_format,
 	.get_fmt = hi847_get_format,
+	.get_selection = hi847_get_selection,
 	.enum_mbus_code = hi847_enum_mbus_code,
 	.enum_frame_size = hi847_enum_frame_size,
 };
@@ -2821,8 +2899,9 @@ static int hi847_identify_module(struct hi847 *hi847)
 	return 0;
 }
 
-static int hi847_check_hwcfg(struct device *dev)
+static int hi847_check_hwcfg(struct hi847 *hi847)
 {
+	struct device *dev = hi847->dev;
 	struct fwnode_handle *ep;
 	struct fwnode_handle *fwnode = dev_fwnode(dev);
 	struct v4l2_fwnode_endpoint bus_cfg = {
@@ -2856,19 +2935,32 @@ static int hi847_check_hwcfg(struct device *dev)
 		goto check_hwcfg_error;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(link_freq_menu_items); i++) {
-		for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++) {
+	/*
+	 * Every link frequency the board describes must be one the sensor
+	 * supports. A board that runs only the 400 MHz rate lists only that
+	 * one; requiring the whole menu in the device tree, as this driver
+	 * used to, rejected such a board even though 400 MHz is supported.
+	 */
+	for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++) {
+		for (i = 0; i < ARRAY_SIZE(link_freq_menu_items); i++) {
 			if (link_freq_menu_items[i] ==
 				bus_cfg.link_frequencies[j])
 				break;
 		}
 
-		if (j == bus_cfg.nr_of_link_frequencies) {
-			dev_err(dev, "no link frequency %lld supported",
-				link_freq_menu_items[i]);
+		if (i == ARRAY_SIZE(link_freq_menu_items)) {
+			dev_err(dev, "link frequency %lld is not supported",
+				bus_cfg.link_frequencies[j]);
 			ret = -EINVAL;
 			goto check_hwcfg_error;
 		}
+
+		hi847->link_freq_bitmap |= BIT(i);
+	}
+
+	if (!hi847->link_freq_bitmap) {
+		ret = -EINVAL;
+		goto check_hwcfg_error;
 	}
 
 check_hwcfg_error:
@@ -2991,7 +3083,7 @@ static int hi847_probe(struct i2c_client *client)
 				     "external clock %lu is not supported\n",
 				     freq);
 
-	ret = hi847_check_hwcfg(hi847->dev);
+	ret = hi847_check_hwcfg(hi847);
 	if (ret) {
 		dev_err(hi847->dev, "failed to get HW configuration: %d",
 			ret);
@@ -3016,7 +3108,7 @@ static int hi847_probe(struct i2c_client *client)
 	}
 
 	mutex_init(&hi847->mutex);
-	hi847->cur_mode = &supported_modes[0];
+	hi847->cur_mode = hi847_default_mode(hi847);
 	ret = hi847_init_controls(hi847);
 	if (ret) {
 		dev_err(hi847->dev, "failed to init controls: %d", ret);
