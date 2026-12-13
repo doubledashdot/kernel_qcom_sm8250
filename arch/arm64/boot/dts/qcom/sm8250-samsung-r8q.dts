@@ -1354,6 +1354,9 @@
 
 &i2c15 {
 	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&qup_i2c15_default &nfc_clk_req_default &nfc_irq_default
+		     &nfc_ven_default &nfc_firm_default>;
 	status = "okay";
 
 	nfc@27 {
@@ -1363,9 +1366,15 @@
 		interrupts = <31 IRQ_TYPE_EDGE_RISING>;
 		en-gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
 		wake-gpios = <&tlmm 9 GPIO_ACTIVE_HIGH>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&nfc_clk_req_default &nfc_irq_default
-			     &nfc_ven_default &nfc_firm_default>;
+	};
+
+	nfc@2b {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x2b>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <31 IRQ_TYPE_EDGE_RISING>;
+		enable-gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 9 GPIO_ACTIVE_HIGH>;
 	};
 };
 
