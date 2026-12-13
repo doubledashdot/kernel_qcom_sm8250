@@ -364,12 +364,45 @@ static int s3fwrn5_i2c_probe(struct i2c_client *client)
 	i2c_set_clientdata(client, phy);
 
 	phy->common.gpio_en = devm_gpiod_get(&client->dev, "en", GPIOD_OUT_HIGH);
-	if (IS_ERR(phy->common.gpio_en))
-		return PTR_ERR(phy->common.gpio_en);
+	if (IS_ERR(phy->common.gpio_en)) {
+		ret = PTR_ERR(phy->common.gpio_en);
+		return (ret == -EBUSY || ret == -EPROBE_DEFER) ?
+		       -EPROBE_DEFER : ret;
+	}
 
 	phy->common.gpio_fw_wake = devm_gpiod_get(&client->dev, "wake", GPIOD_OUT_LOW);
-	if (IS_ERR(phy->common.gpio_fw_wake))
-		return PTR_ERR(phy->common.gpio_fw_wake);
+	if (IS_ERR(phy->common.gpio_fw_wake)) {
+		ret = PTR_ERR(phy->common.gpio_fw_wake);
+		return (ret == -EBUSY || ret == -EPROBE_DEFER) ?
+		       -EPROBE_DEFER : ret;
+	}
+
+	/*
+	 * Verify S3FWRN5 hardware presence before claiming the shared NFC
+	 * GPIOs/IRQ permanently so boards with an NXP NCI chip at 0x2b can probe.
+	 */
+	gpiod_set_value_cansleep(phy->common.gpio_en, 0);
+	gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 1);
+	msleep(20);
+	{
+		static const u8 core_reset_cmd[4] = { 0x20, 0x00, 0x01, 0x01 };
+		int tries;
+
+		for (tries = 0; tries < 2; tries++) {
+			ret = i2c_master_send(client, core_reset_cmd,
+					      sizeof(core_reset_cmd));
+			if (ret == sizeof(core_reset_cmd))
+				break;
+			usleep_range(10000, 15000);
+		}
+	}
+	gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 0);
+	gpiod_set_value_cansleep(phy->common.gpio_en, 1);
+	if (ret < 0) {
+		dev_info(&client->dev, "No S3FWRN5 controller at 0x%02x (%d)\n",
+			 client->addr, ret);
+		return -ENODEV;
+	}
 
 	/*
 	 * S3FWRN5 depends on a clock input ("XI" pin) to function properly.
