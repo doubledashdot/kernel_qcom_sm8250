@@ -158,7 +158,7 @@ int iris_hfi_queue_msg_read(struct iris_core *core, void *pkt)
 	int ret = 0;
 
 	mutex_lock(&core->lock);
-	if (core->state != IRIS_CORE_INIT) {
+	if (core->state != IRIS_CORE_INIT && core->state != IRIS_CORE_ERROR) {
 		ret = -EINVAL;
 		goto unlock;
 	}
@@ -180,7 +180,7 @@ int iris_hfi_queue_dbg_read(struct iris_core *core, void *pkt)
 	int ret = 0;
 
 	mutex_lock(&core->lock);
-	if (core->state != IRIS_CORE_INIT) {
+	if (core->state != IRIS_CORE_INIT && core->state != IRIS_CORE_ERROR) {
 		ret = -EINVAL;
 		goto unlock;
 	}
@@ -268,6 +268,22 @@ int iris_hfi_queues_init(struct iris_core *core)
 		return -ENOMEM;
 	}
 
+	core->eos_vaddr = dma_alloc_attrs(core->dev, SZ_4K,
+					  &core->eos_daddr,
+					  GFP_KERNEL, DMA_ATTR_WRITE_COMBINE);
+	if (!core->eos_vaddr) {
+		dev_err(core->dev, "eos dummy buffer alloc and map failed\n");
+		dma_free_attrs(core->dev, SFR_SIZE, core->sfr_vaddr,
+			       core->sfr_daddr, DMA_ATTR_WRITE_COMBINE);
+		core->sfr_vaddr = NULL;
+		core->sfr_daddr = 0;
+		dma_free_attrs(core->dev, queue_size, core->iface_q_table_vaddr,
+			       core->iface_q_table_daddr, DMA_ATTR_WRITE_COMBINE);
+		core->iface_q_table_vaddr = NULL;
+		return -ENOMEM;
+	}
+	memset(core->eos_vaddr, 0, SZ_4K);
+
 	iris_hfi_queue_init(core, IFACEQ_CMDQ_ID, &core->command_queue);
 	iris_hfi_queue_init(core, IFACEQ_MSGQ_ID, &core->message_queue);
 	iris_hfi_queue_init(core, IFACEQ_DBGQ_ID, &core->debug_queue);
@@ -299,6 +315,13 @@ void iris_hfi_queues_deinit(struct iris_core *core)
 	iris_hfi_queue_deinit(&core->debug_queue);
 	iris_hfi_queue_deinit(&core->message_queue);
 	iris_hfi_queue_deinit(&core->command_queue);
+
+	if (core->eos_vaddr) {
+		dma_free_attrs(core->dev, SZ_4K, core->eos_vaddr,
+			       core->eos_daddr, DMA_ATTR_WRITE_COMBINE);
+		core->eos_vaddr = NULL;
+		core->eos_daddr = 0;
+	}
 
 	dma_free_attrs(core->dev, SFR_SIZE, core->sfr_vaddr,
 		       core->sfr_daddr, DMA_ATTR_WRITE_COMBINE);

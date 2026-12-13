@@ -459,7 +459,9 @@ static int iris_hfi_gen1_session_drain(struct iris_inst *inst, u32 plane)
 		ip_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_EMPTY_BUFFER;
 		ip_pkt.shdr.session_id = inst->session_id;
 		ip_pkt.flags = HFI_BUFFERFLAG_EOS;
-		ip_pkt.packet_buffer = 0xdeadb000;
+		ip_pkt.input_tag = 0xdeadb000;
+		ip_pkt.alloc_len = inst->core->eos_daddr ? SZ_4K : 0;
+		ip_pkt.packet_buffer = inst->core->eos_daddr;
 
 		return iris_hfi_queue_cmd_write(inst->core, &ip_pkt, ip_pkt.shdr.hdr.size);
 	}
