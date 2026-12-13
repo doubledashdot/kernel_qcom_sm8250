@@ -19,13 +19,15 @@ void iris_core_deinit(struct iris_core *core)
 
 	mutex_lock(&core->lock);
 	if (core->state != IRIS_CORE_DEINIT) {
+		core->state = IRIS_CORE_DEINIT;
 		iris_fw_unload(core);
+		mutex_unlock(&core->lock);
 
 		if (!ret)
 			iris_vpu_power_off(core);
 
+		mutex_lock(&core->lock);
 		iris_hfi_queues_deinit(core);
-		core->state = IRIS_CORE_DEINIT;
 	}
 	mutex_unlock(&core->lock);
 
