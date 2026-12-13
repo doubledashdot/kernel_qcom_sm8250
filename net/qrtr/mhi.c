@@ -167,6 +167,14 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
 	enum mhi_state state;
 
+	/*
+	 * Controllers with no_m3 keep the device in M0 while transitioning
+	 * the host to MHI_PM_M3 (and may disable PCI MMIO in suspend), so
+	 * reading MHISTATUS or resetting channels here would time out.
+	 */
+	if (mhi_dev->mhi_cntrl->no_m3)
+		return 0;
+
 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
 	/*
 	 * If the device is in suspend state, then no need for the
@@ -186,6 +194,9 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 	enum mhi_state state;
 	int rc;
+
+	if (mhi_dev->mhi_cntrl->no_m3)
+		return 0;
 
 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
 	/*
