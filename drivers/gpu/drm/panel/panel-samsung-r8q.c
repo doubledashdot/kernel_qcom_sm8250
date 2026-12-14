@@ -56,6 +56,11 @@ module_param(use_vendor_pps, bool, 0644);
 MODULE_PARM_DESC(use_vendor_pps,
 		 "Send the bootloader's PPS bytes instead of the one computed for the DSC encoder (debug)");
 
+static bool acl_enable = true;
+module_param(acl_enable, bool, 0644);
+MODULE_PARM_DESC(acl_enable,
+		 "Enable AMOLED Automatic Current Limit (15% power saving on bright frames)");
+
 struct s6e3fc3 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -258,6 +263,15 @@ static int s6e3fc3_on(struct s6e3fc3 *ctx)
 	/* brightness control block on, then the current backlight level */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
 	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, bl_cmd, sizeof(bl_cmd));
+	if (acl_enable) {
+		/* ACL ON: 32-frame avg, start step 50%, normal ACL 15% */
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x03, 0xb3, 0x65);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x65,
+					     0x55, 0x00, 0xb0, 0x51, 0x66, 0x98, 0x15,
+					     0x55, 0x55, 0x55, 0x08, 0xf1, 0xc6, 0x48,
+					     0x40, 0x00, 0x20, 0x10, 0x09);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE, 0x03);
+	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
 	s6e3fc3_key_lvl2_off(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 90);
@@ -357,6 +371,10 @@ static int ea8079b_on(struct s6e3fc3 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb7, 0x01, 0x5c, 0xcb, 0x0d, 0xc0, 0x16);
 	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, bl_cmd, sizeof(bl_cmd));
+	if (acl_enable) {
+		/* ACL ON: 32-frame avg, start 50%, ACL 15% (LUT programmed above) */
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE, 0x02);
+	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
 	s6e3fc3_key_lvl2_off(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 110);
