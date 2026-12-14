@@ -6,7 +6,9 @@
 
 #include <linux/debugfs.h>
 #include <linux/hwspinlock.h>
+#include <linux/init.h>
 #include <linux/io.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -16,6 +18,7 @@
 #include <linux/slab.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/socinfo.h>
+#include <linux/unaligned.h>
 
 #include "smem.h"
 
@@ -869,6 +872,87 @@ int qcom_smem_get_feature_code(u32 *code)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_smem_get_feature_code);
+
+#define SMEM_ID_VENDOR1		135
+#define SEC_SMEM_VEN1_MAGIC	0x314e4556314e4556ULL /* "VEN1VEN1" */
+
+static int samsung_board_rev_override = -1;
+module_param_named(samsung_board_rev, samsung_board_rev_override, int, 0444);
+MODULE_PARM_DESC(samsung_board_rev,
+		 "Override Samsung hardware board revision (from SMEM_ID_VENDOR1)");
+
+#ifndef MODULE
+static int __init qcom_smem_samsung_rev_setup(char *p)
+{
+	u32 val;
+
+	if (!p || kstrtou32(p, 0, &val)) {
+		pr_warn("qcom-smem: invalid androidboot.revision=%s\n",
+			p ? p : "(null)");
+		return -EINVAL;
+	}
+
+	samsung_board_rev_override = val;
+	pr_info("qcom-smem: androidboot.revision=%u\n", val);
+
+	return 0;
+}
+early_param("androidboot.revision", qcom_smem_samsung_rev_setup);
+#endif
+
+/**
+ * qcom_smem_samsung_get_board_rev() - read Samsung hardware board revision
+ * @rev: On success, receives the Samsung board revision integer.
+ *
+ * Uses androidboot.revision / module parameter override if supplied, otherwise
+ * reads Samsung's SMEM_ID_VENDOR1 (item 135) populated by the bootloader.
+ * Supports sec_smem_id_vendor1 v3..v5, v6 (32-byte odm_t prefix), and v7+.
+ *
+ * Return: 0 on success, -EPROBE_DEFER if SMEM is not ready yet, or negative
+ * errno if unavailable or unrecognized.
+ */
+int qcom_smem_samsung_get_board_rev(u32 *rev)
+{
+	size_t size = 0;
+	u64 ver;
+	u32 hw_rev;
+	const u8 *raw;
+
+	if (!rev)
+		return -EINVAL;
+
+	if (samsung_board_rev_override >= 0) {
+		*rev = samsung_board_rev_override;
+		return 0;
+	}
+
+	raw = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_ID_VENDOR1, &size);
+	if (IS_ERR(raw))
+		return PTR_ERR(raw);
+
+	if (size >= 24 && get_unaligned_le64(raw) == SEC_SMEM_VEN1_MAGIC) {
+		ver = get_unaligned_le64(raw + 8);
+		if (ver >= 7)
+			hw_rev = raw[16];
+		else
+			hw_rev = (u32)get_unaligned_le64(raw + 16);
+	} else if (size >= 56 &&
+		   get_unaligned_le64(raw + 32) == SEC_SMEM_VEN1_MAGIC) {
+		ver = get_unaligned_le64(raw + 40);
+		hw_rev = (u32)get_unaligned_le64(raw + 48);
+	} else {
+		pr_warn_once("qcom-smem: SMEM_ID_VENDOR1 unrecognized (size=%zu, head=%*ph)\n",
+			     size, (int)min_t(size_t, size, 24), raw);
+		return -ENOENT;
+	}
+
+	pr_info_once("qcom-smem: Samsung board_rev=%u (SMEM_ID_VENDOR1 v%llu, size=%zu)\n",
+		     hw_rev, ver, size);
+	*rev = hw_rev;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_smem_samsung_get_board_rev);
 
 static int qcom_smem_get_sbl_version(struct qcom_smem *smem)
 {
