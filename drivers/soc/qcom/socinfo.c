@@ -227,6 +227,7 @@ struct socinfo_params {
 	u32 boot_cluster;
 	u32 boot_core;
 	u32 raw_package_type;
+	u32 samsung_board_rev;
 };
 
 struct smem_image_version {
@@ -707,6 +708,11 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 	unsigned int pmic_array_offset;
 
 	qcom_socinfo->dbg_root = debugfs_create_dir("qcom_socinfo", NULL);
+
+	if (!qcom_smem_samsung_get_board_rev(&qcom_socinfo->info.samsung_board_rev))
+		debugfs_create_u32("samsung_board_rev", 0444,
+				   qcom_socinfo->dbg_root,
+				   &qcom_socinfo->info.samsung_board_rev);
 
 	qcom_socinfo->info.fmt = __le32_to_cpu(info->fmt);
 
