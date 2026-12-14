@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <drm/drm_panel.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
@@ -14,6 +15,7 @@
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 /* Register Map */
 
@@ -271,6 +273,11 @@ struct bt541_ts_data {
 	u16 regdata_version;
 	u16 icon_status_reg;
 	const struct zinitix_chip_data *chip;
+	struct work_struct resume_work;
+	struct drm_panel_follower panel_follower;
+	bool following_panel;
+	bool panel_off;
+	bool powered;
 };
 
 static int zinitix_read_data(struct bt541_ts_data *bt541,
@@ -720,9 +727,25 @@ out:
 	return IRQ_HANDLED;
 }
 
+static void zinitix_release_all_fingers(struct bt541_ts_data *bt541)
+{
+	int i;
+
+	for (i = 0; i < bt541->chip->max_fingers; i++) {
+		input_mt_slot(bt541->input_dev, i);
+		input_mt_report_slot_state(bt541->input_dev, MT_TOOL_FINGER,
+					   false);
+	}
+	input_mt_sync_frame(bt541->input_dev);
+	input_sync(bt541->input_dev);
+}
+
 static int zinitix_start(struct bt541_ts_data *bt541)
 {
 	int error;
+
+	if (bt541->powered)
+		return 0;
 
 	error = regulator_bulk_enable(ARRAY_SIZE(bt541->supplies),
 				      bt541->supplies);
@@ -738,26 +761,35 @@ static int zinitix_start(struct bt541_ts_data *bt541)
 	if (error) {
 		dev_err(&bt541->client->dev,
 			"Error while sending power-on sequence: %d\n", error);
-		return error;
+		goto err_disable_regulators;
 	}
 
 	error = zinitix_init_touch(bt541);
 	if (error) {
 		dev_err(&bt541->client->dev,
 			"Error while configuring touch IC\n");
-		return error;
+		goto err_disable_regulators;
 	}
 
+	bt541->powered = true;
 	enable_irq(bt541->client->irq);
 
 	return 0;
+
+err_disable_regulators:
+	regulator_bulk_disable(ARRAY_SIZE(bt541->supplies), bt541->supplies);
+	return error;
 }
 
 static int zinitix_stop(struct bt541_ts_data *bt541)
 {
 	int error;
 
+	if (!bt541->powered)
+		return 0;
+
 	disable_irq(bt541->client->irq);
+	zinitix_release_all_fingers(bt541);
 
 	error = regulator_bulk_disable(ARRAY_SIZE(bt541->supplies),
 				       bt541->supplies);
@@ -767,12 +799,17 @@ static int zinitix_stop(struct bt541_ts_data *bt541)
 		return error;
 	}
 
+	bt541->powered = false;
+
 	return 0;
 }
 
 static int zinitix_input_open(struct input_dev *dev)
 {
 	struct bt541_ts_data *bt541 = input_get_drvdata(dev);
+
+	if (bt541->panel_off)
+		return 0;
 
 	return zinitix_start(bt541);
 }
@@ -844,6 +881,45 @@ static int zinitix_init_input_dev(struct bt541_ts_data *bt541)
 	return 0;
 }
 
+static void zinitix_resume_work(struct work_struct *work)
+{
+	struct bt541_ts_data *bt541 =
+		container_of(work, struct bt541_ts_data, resume_work);
+
+	guard(mutex)(&bt541->input_dev->mutex);
+	bt541->panel_off = false;
+	if (input_device_enabled(bt541->input_dev))
+		zinitix_start(bt541);
+}
+
+static int zinitix_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct bt541_ts_data *bt541 =
+		container_of(follower, struct bt541_ts_data, panel_follower);
+
+	schedule_work(&bt541->resume_work);
+	return 0;
+}
+
+static int zinitix_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct bt541_ts_data *bt541 =
+		container_of(follower, struct bt541_ts_data, panel_follower);
+
+	cancel_work_sync(&bt541->resume_work);
+
+	guard(mutex)(&bt541->input_dev->mutex);
+	bt541->panel_off = true;
+	zinitix_stop(bt541);
+
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs zinitix_panel_follower_funcs = {
+	.panel_prepared = zinitix_panel_prepared,
+	.panel_unpreparing = zinitix_panel_unpreparing,
+};
+
 static int zinitix_ts_probe(struct i2c_client *client)
 {
 	struct bt541_ts_data *bt541;
@@ -860,6 +936,7 @@ static int zinitix_ts_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	bt541->client = client;
+	INIT_WORK(&bt541->resume_work, zinitix_resume_work);
 	i2c_set_clientdata(client, bt541);
 
 	bt541->chip = i2c_get_match_data(client);
@@ -942,13 +1019,37 @@ static int zinitix_ts_probe(struct i2c_client *client)
 		return -EINVAL;
 	}
 
+	if (drm_is_panel_follower(&client->dev)) {
+		bt541->panel_follower.funcs = &zinitix_panel_follower_funcs;
+		error = drm_panel_add_follower(&client->dev,
+					       &bt541->panel_follower);
+		if (error)
+			return error;
+		bt541->following_panel = true;
+	}
+
 	return 0;
+}
+
+static void zinitix_ts_remove(struct i2c_client *client)
+{
+	struct bt541_ts_data *bt541 = i2c_get_clientdata(client);
+
+	if (bt541->following_panel)
+		drm_panel_remove_follower(&bt541->panel_follower);
+
+	cancel_work_sync(&bt541->resume_work);
 }
 
 static int zinitix_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct bt541_ts_data *bt541 = i2c_get_clientdata(client);
+
+	if (bt541->following_panel)
+		return 0;
+
+	cancel_work_sync(&bt541->resume_work);
 
 	guard(mutex)(&bt541->input_dev->mutex);
 
@@ -963,6 +1064,9 @@ static int zinitix_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct bt541_ts_data *bt541 = i2c_get_clientdata(client);
 	int error;
+
+	if (bt541->following_panel)
+		return 0;
 
 	guard(mutex)(&bt541->input_dev->mutex);
 
@@ -979,6 +1083,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(zinitix_pm_ops, zinitix_suspend, zinitix_resume)
 
 static struct i2c_driver zinitix_ts_driver = {
 	.probe = zinitix_ts_probe,
+	.remove = zinitix_ts_remove,
 	.driver = {
 		.name = "Zinitix-TS",
 		.pm = pm_sleep_ptr(&zinitix_pm_ops),
