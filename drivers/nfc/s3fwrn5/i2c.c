@@ -378,17 +378,33 @@ static int s3fwrn5_i2c_probe(struct i2c_client *client)
 	}
 
 	/*
+	 * S3FWRN5 depends on a clock input ("XI" pin) to function properly.
+	 * Enable it before probing the controller over I2C.
+	 */
+	phy->clk = devm_clk_get_optional_enabled(&client->dev, NULL);
+	if (IS_ERR(phy->clk))
+		return dev_err_probe(&client->dev, PTR_ERR(phy->clk),
+				     "failed to get clock\n");
+
+	/*
 	 * Verify S3FWRN5 hardware presence before claiming the shared NFC
 	 * GPIOs/IRQ permanently so boards with an NXP NCI chip at 0x2b can probe.
+	 * Release EN with WAKE low first so the controller boots into NCI mode
+	 * rather than firmware download mode, then assert WAKE before sending
+	 * NCI CORE_RESET_CMD.
 	 */
+	gpiod_set_value_cansleep(phy->common.gpio_en, 1);
+	gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 0);
+	msleep(S3FWRN5_EN_WAIT_TIME);
 	gpiod_set_value_cansleep(phy->common.gpio_en, 0);
+	msleep(S3FWRN5_EN_WAIT_TIME);
 	gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 1);
-	msleep(20);
+	msleep(S3FWRN5_EN_WAIT_TIME);
 	{
 		static const u8 core_reset_cmd[4] = { 0x20, 0x00, 0x01, 0x01 };
 		int tries;
 
-		for (tries = 0; tries < 2; tries++) {
+		for (tries = 0; tries < 3; tries++) {
 			ret = i2c_master_send(client, core_reset_cmd,
 					      sizeof(core_reset_cmd));
 			if (ret == sizeof(core_reset_cmd))
@@ -398,22 +414,12 @@ static int s3fwrn5_i2c_probe(struct i2c_client *client)
 	}
 	gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 0);
 	gpiod_set_value_cansleep(phy->common.gpio_en, 1);
-	if (ret < 0) {
+	msleep(S3FWRN5_EN_WAIT_TIME);
+	if (ret != 4) {
 		dev_info(&client->dev, "No S3FWRN5 controller at 0x%02x (%d)\n",
-			 client->addr, ret);
+			 client->addr, ret < 0 ? ret : -EIO);
 		return -ENODEV;
 	}
-
-	/*
-	 * S3FWRN5 depends on a clock input ("XI" pin) to function properly.
-	 * Depending on the hardware configuration this could be an always-on
-	 * oscillator or some external clock that must be explicitly enabled.
-	 * Make sure the clock is running before starting S3FWRN5.
-	 */
-	phy->clk = devm_clk_get_optional_enabled(&client->dev, NULL);
-	if (IS_ERR(phy->clk))
-		return dev_err_probe(&client->dev, PTR_ERR(phy->clk),
-				     "failed to get clock\n");
 
 	ret = s3fwrn5_probe(&phy->common.ndev, phy, &phy->i2c_dev->dev,
 			    &i2c_phy_ops);
