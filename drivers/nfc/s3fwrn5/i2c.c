@@ -44,7 +44,7 @@ struct s3fwrn5_i2c_phy {
 static void s3fwrn5_i2c_raw_power_on(struct s3fwrn5_i2c_phy *phy)
 {
 	s3fwrn5_phy_power_ctrl(&phy->common, S3FWRN5_MODE_NCI);
-	gpiod_set_value(phy->common.gpio_fw_wake, 1);
+	gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 1);
 	msleep(S3FWRN5_EN_WAIT_TIME);
 	phy->irq_skip = false;
 }
@@ -52,7 +52,7 @@ static void s3fwrn5_i2c_raw_power_on(struct s3fwrn5_i2c_phy *phy)
 static void s3fwrn5_i2c_raw_power_off(struct s3fwrn5_i2c_phy *phy)
 {
 	phy->irq_skip = true;
-	gpiod_set_value(phy->common.gpio_fw_wake, 0);
+	gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 0);
 	s3fwrn5_phy_power_ctrl(&phy->common, S3FWRN5_MODE_COLD);
 }
 
