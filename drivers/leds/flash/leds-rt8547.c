@@ -14,8 +14,10 @@
 #include <linux/leds.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/soc/qcom/smem.h>
 #include <linux/spinlock.h>
 
 #define RT8547_ADDR			0x99
@@ -98,6 +100,26 @@ static int rt8547_probe(struct platform_device *pdev)
 	struct rt8547 *rt;
 	u32 max_ua = RT8547_MAX_UA;
 	int ret;
+
+	if (of_machine_is_compatible("samsung,r8q")) {
+		u32 rev;
+
+		ret = qcom_smem_samsung_get_board_rev(&rev);
+		if (ret == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		if (ret) {
+			dev_warn(dev,
+				 "r8q board_rev unavailable (%d), skipping RT8547\n",
+				 ret);
+			return -ENODEV;
+		}
+		if (rev >= 8) {
+			dev_info(dev,
+				 "skipping RT8547 on r8q board_rev %u (>= 8)\n",
+				 rev);
+			return -ENODEV;
+		}
+	}
 
 	rt = devm_kzalloc(dev, sizeof(*rt), GFP_KERNEL);
 	if (!rt)
