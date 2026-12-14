@@ -351,13 +351,15 @@
 	};
 
 	/*
-	 * ModelGauge fuel gauge -- left IRQ-less on purpose so the read-only
-	 * telemetry keeps working even if the charger/MFD above fails to probe
-	 * (the max17042 "Failed to get IRQ" dmesg lines are benign; it polls).
+	 * ModelGauge m5 fuel gauge. Mainline max17042_battery does not poll;
+	 * IRQ 2 = INTSRC FG of the MAX77705 MFD enables 1% SOC change alerts
+	 * so userspace gets live battery level updates without plugging in.
 	 */
 	fuel-gauge@36 {
 		compatible = "maxim,max77705-battery";
 		reg = <0x36>;
+		interrupt-parent = <&max77705>;
+		interrupts = <2>;
 		maxim,rsns-microohm = <5000>;
 	};
 };
