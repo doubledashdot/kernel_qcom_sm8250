@@ -72,7 +72,8 @@
 	 * TSP power: discrete LDO switched by TLMM 92 (downstream
 	 * "tsp_ldo_en", fragment@177). The PMIC-LDO touch supplies seen in
 	 * the qcom reference dtbo (st_fts@49 on se13) are NOT wired on r8q.
-	 * always-on for bring-up so the bus can be probed at any time.
+	 * Boot-on so initial probe runs smoothly; the touchscreen driver
+	 * powers the rail down when the panel unprepares / system suspends.
 	 */
 	vreg_tsp_3p0: regulator-tsp-3p0 {
 		compatible = "regulator-fixed";
@@ -81,7 +82,7 @@
 		regulator-max-microvolt = <3000000>;
 		gpio = <&tlmm 92 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
-		regulator-always-on;
+		regulator-boot-on;
 	};
 
 	/*
@@ -232,7 +233,7 @@
 		touchscreen-size-y = <2400>;
 	};
 
-	touchscreen@49 {
+	touchscreen_fts5: touchscreen@49 {
 		compatible = "samsung,fts5cu56a";
 		reg = <0x49>;
 		interrupt-parent = <&tlmm>;
@@ -1076,7 +1077,7 @@
 
 	status = "okay";
 
-	panel@0 {
+	panel: panel@0 {
 		compatible = "samsung,s6e3fc3-ams646yd01";
 		reg = <0>;
 
@@ -1092,6 +1093,10 @@
 			};
 		};
 	};
+};
+
+&touchscreen_fts5 {
+	panel = <&panel>;
 };
 
 &mdss_dsi0_out {
