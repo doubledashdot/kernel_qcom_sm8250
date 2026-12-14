@@ -10,6 +10,7 @@
  * records drained from a FIFO at reg 0x60/0x61.
  */
 
+#include <drm/drm_panel.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
@@ -17,7 +18,10 @@
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/pm.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 #define FTS_READ_DEVICE_ID	0x22
 #define FTS_ID0			0x48
@@ -50,6 +54,11 @@ struct fts5_data {
 	struct input_dev *input;
 	struct regulator_bulk_data supplies[2];
 	struct touchscreen_properties prop;
+	struct mutex pm_lock;
+	struct work_struct resume_work;
+	struct drm_panel_follower panel_follower;
+	bool following_panel;
+	bool powered;
 };
 
 static int fts5_write(struct fts5_data *ts, const u8 *buf, int len)
@@ -174,7 +183,7 @@ static irqreturn_t fts5_irq_handler(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
-static int fts5_hw_init(struct fts5_data *ts)
+static int fts5_hw_init(struct fts5_data *ts, bool is_probe)
 {
 	static const u8 clear_events = FTS_CMD_CLEAR_ALL_EVENT;
 	static const u8 touchtype[] = { FTS_CMD_SET_TOUCHTYPE,
@@ -182,9 +191,15 @@ static int fts5_hw_init(struct fts5_data *ts)
 	static const u8 int_on[] = { 0xa4, 0x01, 0x01 };
 	static const u8 scan_on[] = { 0xa0, 0x00, 0x01 };
 	u8 id[5];
-	int ret;
+	int ret = -EIO;
+	int attempt;
 
-	ret = fts5_read(ts, FTS_READ_DEVICE_ID, id, sizeof(id));
+	for (attempt = 0; attempt < 15; attempt++) {
+		ret = fts5_read(ts, FTS_READ_DEVICE_ID, id, sizeof(id));
+		if (!ret)
+			break;
+		msleep(20);
+	}
 	if (ret)
 		return dev_err_probe(&ts->client->dev, ret, "no response\n");
 
@@ -192,8 +207,9 @@ static int fts5_hw_init(struct fts5_data *ts)
 		return dev_err_probe(&ts->client->dev, -ENODEV,
 				     "unexpected chip id %*ph\n", 5, id);
 
-	dev_info(&ts->client->dev, "found %c%c %02x %02x rev %02x\n",
-		 id[0], id[1], id[2], id[3], id[4]);
+	if (is_probe)
+		dev_info(&ts->client->dev, "found %c%c %02x %02x rev %02x\n",
+			 id[0], id[1], id[2], id[3], id[4]);
 
 	ret = fts5_system_reset(ts);
 	if (ret)
@@ -210,6 +226,133 @@ static int fts5_hw_init(struct fts5_data *ts)
 	return 0;
 }
 
+static void fts5_release_all_fingers(struct fts5_data *ts)
+{
+	int i;
+
+	for (i = 0; i < FTS_FINGER_MAX; i++) {
+		input_mt_slot(ts->input, i);
+		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
+	}
+	input_mt_sync_frame(ts->input);
+	input_sync(ts->input);
+}
+
+static void fts5_power_down(struct fts5_data *ts)
+{
+	static const u8 scan_off[] = { 0xa0, 0x00, 0x00 };
+	static const u8 int_off[] = { 0xa4, 0x01, 0x00 };
+
+	if (!ts->powered)
+		return;
+
+	disable_irq(ts->client->irq);
+
+	fts5_write(ts, scan_off, sizeof(scan_off));
+	fts5_write(ts, int_off, sizeof(int_off));
+
+	fts5_release_all_fingers(ts);
+
+	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
+	ts->powered = false;
+}
+
+static int fts5_power_up(struct fts5_data *ts)
+{
+	int ret;
+
+	if (ts->powered)
+		return 0;
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(ts->supplies), ts->supplies);
+	if (ret)
+		return ret;
+
+	msleep(30);
+
+	ret = fts5_hw_init(ts, false);
+	if (ret) {
+		regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
+		dev_err(&ts->client->dev, "failed to reinit touchscreen: %d\n",
+			ret);
+		return ret;
+	}
+
+	ts->powered = true;
+	enable_irq(ts->client->irq);
+	return 0;
+}
+
+static void fts5_resume_work(struct work_struct *work)
+{
+	struct fts5_data *ts = container_of(work, struct fts5_data, resume_work);
+
+	mutex_lock(&ts->pm_lock);
+	fts5_power_up(ts);
+	mutex_unlock(&ts->pm_lock);
+}
+
+static int fts5_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct fts5_data *ts = container_of(follower, struct fts5_data,
+					    panel_follower);
+
+	schedule_work(&ts->resume_work);
+	return 0;
+}
+
+static int fts5_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct fts5_data *ts = container_of(follower, struct fts5_data,
+					    panel_follower);
+
+	cancel_work_sync(&ts->resume_work);
+
+	mutex_lock(&ts->pm_lock);
+	fts5_power_down(ts);
+	mutex_unlock(&ts->pm_lock);
+
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs fts5_panel_follower_funcs = {
+	.panel_prepared = fts5_panel_prepared,
+	.panel_unpreparing = fts5_panel_unpreparing,
+};
+
+static int fts5_suspend(struct device *dev)
+{
+	struct fts5_data *ts = dev_get_drvdata(dev);
+
+	if (ts->following_panel)
+		return 0;
+
+	cancel_work_sync(&ts->resume_work);
+
+	mutex_lock(&ts->pm_lock);
+	fts5_power_down(ts);
+	mutex_unlock(&ts->pm_lock);
+
+	return 0;
+}
+
+static int fts5_resume(struct device *dev)
+{
+	struct fts5_data *ts = dev_get_drvdata(dev);
+	int ret;
+
+	if (ts->following_panel)
+		return 0;
+
+	mutex_lock(&ts->pm_lock);
+	ret = fts5_power_up(ts);
+	mutex_unlock(&ts->pm_lock);
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(fts5_pm_ops, fts5_suspend, fts5_resume);
+
 static int fts5_probe(struct i2c_client *client)
 {
 	struct fts5_data *ts;
@@ -220,6 +363,8 @@ static int fts5_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ts->client = client;
+	mutex_init(&ts->pm_lock);
+	INIT_WORK(&ts->resume_work, fts5_resume_work);
 
 	ts->supplies[0].supply = "avdd";
 	ts->supplies[1].supply = "vdd";
@@ -232,10 +377,9 @@ static int fts5_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	/* power-on to firmware-ready is a few hundred ms */
-	msleep(300);
+	msleep(30);
 
-	ret = fts5_hw_init(ts);
+	ret = fts5_hw_init(ts, true);
 	if (ret)
 		goto err_disable;
 
@@ -269,11 +413,27 @@ static int fts5_probe(struct i2c_client *client)
 
 	ret = devm_request_threaded_irq(&client->dev, client->irq, NULL,
 					fts5_irq_handler,
-					IRQF_ONESHOT, "fts5cu56a", ts);
+					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					"fts5cu56a", ts);
 	if (ret)
 		goto err_disable;
 
+	ts->powered = true;
+	enable_irq(client->irq);
 	i2c_set_clientdata(client, ts);
+
+	if (drm_is_panel_follower(&client->dev)) {
+		ts->panel_follower.funcs = &fts5_panel_follower_funcs;
+		ret = drm_panel_add_follower(&client->dev,
+					     &ts->panel_follower);
+		if (ret) {
+			disable_irq(client->irq);
+			ts->powered = false;
+			goto err_disable;
+		}
+		ts->following_panel = true;
+	}
+
 	return 0;
 
 err_disable:
@@ -285,7 +445,14 @@ static void fts5_remove(struct i2c_client *client)
 {
 	struct fts5_data *ts = i2c_get_clientdata(client);
 
-	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
+	if (ts->following_panel)
+		drm_panel_remove_follower(&ts->panel_follower);
+
+	cancel_work_sync(&ts->resume_work);
+
+	mutex_lock(&ts->pm_lock);
+	fts5_power_down(ts);
+	mutex_unlock(&ts->pm_lock);
 }
 
 static const struct of_device_id fts5_of_match[] = {
@@ -304,6 +471,7 @@ static struct i2c_driver fts5_driver = {
 	.driver = {
 		.name = "fts5cu56a",
 		.of_match_table = fts5_of_match,
+		.pm = pm_sleep_ptr(&fts5_pm_ops),
 	},
 	.probe = fts5_probe,
 	.remove = fts5_remove,
