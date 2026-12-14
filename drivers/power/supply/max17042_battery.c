@@ -1530,10 +1530,12 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 						chip->battery->desc->name,
 						chip);
 		if (!ret) {
-			regmap_update_bits(chip->regmap, MAX17042_CONFIG,
-					CFG_ALRT_BIT_ENBL,
-					CFG_ALRT_BIT_ENBL);
 			max17042_enable_soc_alerts(chip);
+			regmap_clear_bits(chip->regmap, MAX17042_STATUS,
+					  0xFFFF & ~(STATUS_POR_BIT | STATUS_BST_BIT));
+			regmap_update_bits(chip->regmap, MAX17042_CONFIG,
+					   CFG_ALRT_BIT_ENBL,
+					   CFG_ALRT_BIT_ENBL);
 		} else {
 			irq = 0;
 			if (ret != -EBUSY)
