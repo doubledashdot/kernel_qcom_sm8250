@@ -153,6 +153,17 @@ static bool gpio_shared_of_node_ignore(struct device_node *node)
 	if (of_property_present(node, "gpio-hog"))
 		return true;
 
+	/*
+	 * Samsung r8q carries mutually exclusive RT8547 (board_rev < 8) and
+	 * KTD2692 (board_rev >= 8) flash LED nodes on the same one-wire TLMM
+	 * GPIOs. Only one driver ever probes at runtime, and both require
+	 * non-sleeping direct GPIO access for microsecond bit-banging.
+	 */
+	if (of_machine_is_compatible("samsung,r8q") &&
+	    (of_device_is_compatible(node, "richtek,rt8547") ||
+	     of_device_is_compatible(node, "kinetic,ktd2692")))
+		return true;
+
 	return false;
 }
 
