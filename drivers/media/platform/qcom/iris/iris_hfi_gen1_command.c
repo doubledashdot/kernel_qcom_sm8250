@@ -1109,7 +1109,8 @@ static int iris_hfi_gen1_set_sufficient_seqchange(struct iris_inst *inst, u32 pl
 	const u32 ptype = HFI_PROPERTY_PARAM_VDEC_ENABLE_SUFFICIENT_SEQCHANGE_EVENT;
 	struct hfi_enable en = { .enable = true };
 
-	if (inst->codec != V4L2_PIX_FMT_VP9)
+	if (inst->codec != V4L2_PIX_FMT_VP9 ||
+	    inst->core->iris_platform_data->skip_sufficient_seqchange)
 		return 0;
 
 	return hfi_gen1_set_property(inst, ptype, &en, sizeof(en));
