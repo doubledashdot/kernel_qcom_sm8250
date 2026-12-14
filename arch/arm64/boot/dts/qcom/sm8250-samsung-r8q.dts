@@ -220,7 +220,7 @@
 	 * because two devices cannot claim the same pin group; a failed
 	 * zinitix probe releases it again for the STM.
 	 */
-	touchscreen@20 {
+	touchscreen_zt: touchscreen@20 {
 		compatible = "zinitix,zt7650";
 		reg = <0x20>;
 		interrupt-parent = <&tlmm>;
@@ -1096,6 +1096,10 @@
 };
 
 &touchscreen_fts5 {
+	panel = <&panel>;
+};
+
+&touchscreen_zt {
 	panel = <&panel>;
 };
 
