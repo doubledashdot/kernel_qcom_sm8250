@@ -127,10 +127,16 @@
 		pinctrl-0 = <&vib_pwm_default>;
 	};
 
-	led-controller {
+	/*
+	 * Both flash IC nodes are kept enabled; the drivers gate themselves at
+	 * probe time by Samsung board_rev read from SMEM_ID_VENDOR1 (item 135)
+	 * so RT8547 binds on rev < 8 and KTD2692 binds on rev >= 8 without
+	 * claiming each other's shared TLMM 117/126 GPIOs or pinctrl.
+	 */
+	led-controller-rt8547 {
 		compatible = "richtek,rt8547";
-		enable-gpios = <&gpp4 0 GPIO_ACTIVE_HIGH>;
-		ctrl-gpios = <&gpp4 4 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&tlmm 117 GPIO_ACTIVE_HIGH>;
+		ctrl-gpios = <&tlmm 126 GPIO_ACTIVE_HIGH>;
 
 		led {
 			label = "white:flash";
@@ -144,8 +150,6 @@
 		compatible = "kinetic,ktd2692";
 		ctrl-gpios = <&tlmm 126 GPIO_ACTIVE_HIGH>;
 		aux-gpios = <&tlmm 117 GPIO_ACTIVE_HIGH>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&flash_led_default>;
 
 		led {
 			label = "white:flash";
@@ -160,6 +164,9 @@
 
 
 &tlmm {
+	pinctrl-names = "default";
+	pinctrl-0 = <&flash_led_default>;
+
 	flash_led_default: flash-led-default-state {
 		pins = "gpio117", "gpio126";
 		function = "gpio";

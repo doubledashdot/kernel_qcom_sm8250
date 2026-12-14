@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/qcom/smem.h>
 
 /* Value related the movie mode */
 #define KTD2692_MOVIE_MODE_CURRENT_LEVELS	16
@@ -291,6 +292,24 @@ static int ktd2692_probe(struct platform_device *pdev)
 	struct led_classdev_flash *fled_cdev;
 	struct ktd2692_led_config_data led_cfg;
 	int ret;
+
+	if (of_machine_is_compatible("samsung,r8q")) {
+		u32 rev;
+
+		ret = qcom_smem_samsung_get_board_rev(&rev);
+		if (ret == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		if (!ret && rev < 8) {
+			dev_info(&pdev->dev,
+				 "skipping KTD2692 on r8q board_rev %u (< 8)\n",
+				 rev);
+			return -ENODEV;
+		}
+		if (ret)
+			dev_warn(&pdev->dev,
+				 "r8q board_rev unavailable (%d), defaulting to KTD2692\n",
+				 ret);
+	}
 
 	led = devm_kzalloc_obj(&pdev->dev, *led);
 	if (!led)
