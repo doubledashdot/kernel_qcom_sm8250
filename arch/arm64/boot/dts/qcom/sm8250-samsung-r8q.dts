@@ -127,6 +127,19 @@
 		pinctrl-0 = <&vib_pwm_default>;
 	};
 
+	led-controller {
+		compatible = "richtek,rt8547";
+		enable-gpios = <&gpp4 0 GPIO_ACTIVE_HIGH>;
+		ctrl-gpios = <&gpp4 4 GPIO_ACTIVE_HIGH>;
+
+		led {
+			label = "white:flash";
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_WHITE>;
+			led-max-microamp = <225000>;
+		};
+	};
+
 	led-controller-ktd2692 {
 		compatible = "kinetic,ktd2692";
 		ctrl-gpios = <&tlmm 126 GPIO_ACTIVE_HIGH>;
