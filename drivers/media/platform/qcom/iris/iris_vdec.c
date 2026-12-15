@@ -372,11 +372,58 @@ void iris_vdec_src_change(struct iris_inst *inst)
 	v4l2_event_queue_fh(&inst->fh, &event);
 }
 
+static struct iris_buffer *iris_vdec_idle_buffer(struct iris_inst *inst,
+						 enum iris_buffer_type type)
+{
+	struct iris_buffers *buffers = &inst->buffers[type];
+	struct iris_buffer *buf;
+
+	if (!buffers->size || buffers->min_count != 1 || !list_is_singular(&buffers->list))
+		return NULL;
+
+	buf = list_first_entry(&buffers->list, struct iris_buffer, list);
+	if (buf->type != type || buf->index || buf->attr || !buf->kvaddr ||
+	    buf->buffer_size != buffers->size)
+		return NULL;
+
+	return buf;
+}
+
+/*
+ * Keep both mappings on a same-session SM8250 H.264 restart. Gen1 may
+ * still reference the previous addresses after a stop. The regular
+ * queue path registers the pair again. Session teardown frees it.
+ */
+static bool iris_vdec_reuse_input_buffers(struct iris_inst *inst)
+{
+	const struct iris_firmware_data *fw = inst->core->iris_firmware_data;
+	struct iris_buffer *bin, *scratch;
+
+	if (inst->core->iris_platform_data != &sm8250_data ||
+	    inst->codec != V4L2_PIX_FMT_H264 || inst->state != IRIS_INST_INIT ||
+	    inst->sub_state || fw != &iris_hfi_gen1_data ||
+	    fw->dec_ip_int_buf_tbl_size != 2 ||
+	    fw->dec_ip_int_buf_tbl[0] != BUF_BIN ||
+	    fw->dec_ip_int_buf_tbl[1] != BUF_SCRATCH_1)
+		return false;
+
+	bin = iris_vdec_idle_buffer(inst, BUF_BIN);
+	scratch = iris_vdec_idle_buffer(inst, BUF_SCRATCH_1);
+	if (!bin || !scratch)
+		return false;
+
+	dev_info(inst->core->dev, "iris-reuse inst=%08x bin=%pad scratch1=%pad size=%zu\n",
+		 inst->session_id, &bin->device_addr, &scratch->device_addr, scratch->buffer_size);
+
+	return true;
+}
+
 int iris_vdec_streamon_input(struct iris_inst *inst)
 {
+	const u32 plane = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	int ret;
 
-	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	ret = iris_set_properties(inst, plane);
 	if (ret)
 		return ret;
 
@@ -384,17 +431,19 @@ int iris_vdec_streamon_input(struct iris_inst *inst)
 	if (ret)
 		return ret;
 
-	iris_get_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	iris_get_internal_buffers(inst, plane);
 
-	ret = iris_destroy_dequeued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
-	if (ret)
-		return ret;
+	if (!iris_vdec_reuse_input_buffers(inst)) {
+		ret = iris_destroy_dequeued_internal_buffers(inst, plane);
+		if (ret)
+			return ret;
 
-	ret = iris_create_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
-	if (ret)
-		return ret;
+		ret = iris_create_internal_buffers(inst, plane);
+		if (ret)
+			return ret;
+	}
 
-	ret = iris_queue_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	ret = iris_queue_internal_buffers(inst, plane);
 	if (ret)
 		return ret;
 
