@@ -155,8 +155,18 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 		inst->crop.height = event.height;
 	}
 
-	inst->fw_min_count = inst->codec == V4L2_PIX_FMT_VP9 ?
-		max_t(u32, event.buf_count, 11) : event.buf_count;
+	switch (inst->codec) {
+	case V4L2_PIX_FMT_H264:
+	case V4L2_PIX_FMT_HEVC:
+		inst->fw_min_count = max_t(u32, event.buf_count, 18);
+		break;
+	case V4L2_PIX_FMT_VP9:
+		inst->fw_min_count = max_t(u32, event.buf_count, 11);
+		break;
+	default:
+		inst->fw_min_count = event.buf_count;
+		break;
+	}
 	inst->buffers[BUF_OUTPUT].min_count = iris_vpu_buf_count(inst, BUF_OUTPUT);
 	inst->buffers[BUF_OUTPUT].size = pixmp_op->plane_fmt[0].sizeimage;
 	ctrl = v4l2_ctrl_find(&inst->ctrl_handler, V4L2_CID_MIN_BUFFERS_FOR_CAPTURE);
