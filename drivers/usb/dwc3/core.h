@@ -33,6 +33,8 @@
 
 #include <linux/power_supply.h>
 
+struct wakeup_source;
+
 /*
  * DWC3 Multiport controllers support up to 15 High-Speed PHYs
  * and 4 SuperSpeed PHYs.
@@ -1288,6 +1290,7 @@ struct dwc3 {
 	u32			gadget_max_speed;
 	enum usb_ssp_rate	max_ssp_rate;
 	enum usb_ssp_rate	gadget_ssp_rate;
+	struct wakeup_source	*gadget_ws;
 
 	u32			ip;
 
