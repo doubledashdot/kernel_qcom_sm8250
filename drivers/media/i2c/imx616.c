@@ -9,6 +9,8 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/math.h>
+#include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
@@ -44,10 +46,11 @@
 #define IMX616_EXPOSURE_MARGIN		18
 
 #define IMX616_REG_AGAIN		CCI_REG16(0x0204)
-#define IMX616_AGAIN_MIN		0
-#define IMX616_AGAIN_MAX		1008
+#define IMX616_AGAIN_MIN		16
+#define IMX616_AGAIN_MAX		1024
 #define IMX616_AGAIN_STEP		1
-#define IMX616_AGAIN_DEFAULT		0
+#define IMX616_AGAIN_DEFAULT		16
+#define IMX616_AGAIN_REG_MAX		1008
 
 #define IMX616_REG_DGAIN_GR		CCI_REG16(0x020e)
 #define IMX616_REG_DGAIN_R		CCI_REG16(0x0210)
@@ -1239,6 +1242,18 @@ static void imx616_update_pad_format(struct imx616 *imx616,
 	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
 }
 
+static u16 imx616_again_to_reg(s32 gain)
+{
+	/*
+	 * V4L2_CID_ANALOGUE_GAIN uses linear 1/16x units (16 = 1x .. 1024 = 64x);
+	 * sensor register 0x0204 encodes gain = 1024 / (1024 - reg).
+	 */
+	u32 val = clamp_t(u32, gain, IMX616_AGAIN_MIN, IMX616_AGAIN_MAX);
+	u32 reg = 1024 - DIV_ROUND_CLOSEST(1024 * IMX616_AGAIN_MIN, val);
+
+	return min_t(u32, reg, IMX616_AGAIN_REG_MAX);
+}
+
 static int imx616_set_dgain(struct imx616 *imx616, u32 val)
 {
 	int ret = 0;
@@ -1274,7 +1289,7 @@ static int imx616_set_ctrl(struct v4l2_ctrl *ctrl)
 	switch (ctrl->id) {
 	case V4L2_CID_ANALOGUE_GAIN:
 		ret = cci_write(imx616->regmap, IMX616_REG_AGAIN,
-				ctrl->val, NULL);
+				imx616_again_to_reg(ctrl->val), NULL);
 		break;
 	case V4L2_CID_DIGITAL_GAIN:
 		ret = imx616_set_dgain(imx616, ctrl->val);
