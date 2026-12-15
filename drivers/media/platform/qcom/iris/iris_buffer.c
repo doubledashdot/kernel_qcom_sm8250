@@ -598,6 +598,22 @@ int iris_queue_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 	return 0;
 }
 
+/**
+ * iris_unqueue_internal_buffers() - clear firmware queue flags after resource release
+ * @inst: iris instance whose internal buffers were released by firmware
+ */
+void iris_unqueue_internal_buffers(struct iris_inst *inst)
+{
+	struct iris_buffer *buffer;
+	u32 type;
+
+	for (type = BUF_BIN; type < BUF_TYPE_MAX; type++) {
+		list_for_each_entry(buffer, &inst->buffers[type].list, list)
+			buffer->attr &= ~(BUF_ATTR_QUEUED | BUF_ATTR_DEFERRED |
+					  BUF_ATTR_PENDING_RELEASE);
+	}
+}
+
 int iris_queue_internal_deferred_buffers(struct iris_inst *inst, enum iris_buffer_type buffer_type)
 {
 	struct iris_buffer *buffer, *next;
@@ -757,15 +773,14 @@ int iris_alloc_and_queue_persist_bufs(struct iris_inst *inst, enum iris_buffer_t
 	int ret;
 	u32 i;
 
-	if (!list_empty(&buffers->list))
-		return 0;
+	if (list_empty(&buffers->list)) {
+		iris_fill_internal_buf_info(inst, buffer_type);
 
-	iris_fill_internal_buf_info(inst, buffer_type);
-
-	for (i = 0; i < buffers->min_count; i++) {
-		ret = iris_create_internal_buffer(inst, buffer_type, i);
-		if (ret)
-			return ret;
+		for (i = 0; i < buffers->min_count; i++) {
+			ret = iris_create_internal_buffer(inst, buffer_type, i);
+			if (ret)
+				return ret;
+		}
 	}
 
 	list_for_each_entry_safe(buffer, next, &buffers->list, list) {
