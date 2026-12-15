@@ -943,13 +943,12 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
 	if (inst->domain == DECODER) {
 		fs.buffer_type = HFI_BUFFER_OUTPUT2;
 		/*
-		 * Keep HFI_BUFFER_OUTPUT2 active dimensions aligned with the input
-		 * bitstream so VPSS does not treat stride/height padding as scaling.
+		 * Match venus SM8250 OUTPUT2 geometry: unaligned active width with
+		 * 32-aligned height so VPSS chroma plane offsets match minigbm/NV12.
 		 */
 		fs.width = inst->fmt_src->fmt.pix_mp.width ?:
 			inst->fmt_dst->fmt.pix_mp.width;
-		fs.height = inst->fmt_src->fmt.pix_mp.height ?:
-			inst->fmt_dst->fmt.pix_mp.height;
+		fs.height = inst->fmt_dst->fmt.pix_mp.height;
 	} else {
 		fs.buffer_type = HFI_BUFFER_OUTPUT;
 		fs.width = inst->fmt_dst->fmt.pix_mp.width;
