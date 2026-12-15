@@ -319,6 +319,17 @@ static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris
 {
 	struct hfi_session_fill_buffer_pkt op_pkt;
 
+	if (inst->domain == DECODER) {
+		u32 need = iris_get_buffer_size(inst, buf->type);
+
+		if (buf->buffer_size < need || buf->data_offset > buf->buffer_size - need)
+			dev_warn_ratelimited(inst->core->dev,
+					     "iris-short inst=%08x type=%u idx=%u addr=%pad size=%zu offset=%u need=%u sub=%x\n",
+					     inst->session_id, buf->type, buf->index,
+					     &buf->device_addr, buf->buffer_size,
+					     buf->data_offset, need, inst->sub_state);
+	}
+
 	op_pkt.shdr.hdr.size = sizeof(struct hfi_session_fill_buffer_pkt);
 	op_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FILL_BUFFER;
 	op_pkt.shdr.session_id = inst->session_id;
