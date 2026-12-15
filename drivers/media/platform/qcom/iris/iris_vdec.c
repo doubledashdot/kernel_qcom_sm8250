@@ -306,10 +306,15 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		inst->buffers[BUF_OUTPUT].min_count = iris_vpu_buf_count(inst, BUF_OUTPUT);
 		inst->buffers[BUF_OUTPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
 
-		inst->crop.top = 0;
-		inst->crop.left = 0;
-		inst->crop.width = f->fmt.pix_mp.width;
-		inst->crop.height = f->fmt.pix_mp.height;
+		if (!((inst->sub_state & IRIS_INST_SUB_FIRST_IPSC) || inst->fw_min_count) ||
+		    !inst->crop.width || !inst->crop.height ||
+		    inst->crop.left + inst->crop.width > fmt->fmt.pix_mp.width ||
+		    inst->crop.top + inst->crop.height > fmt->fmt.pix_mp.height) {
+			inst->crop.top = 0;
+			inst->crop.left = 0;
+			inst->crop.width = f->fmt.pix_mp.width;
+			inst->crop.height = f->fmt.pix_mp.height;
+		}
 		break;
 	default:
 		return -EINVAL;
