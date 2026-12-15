@@ -249,6 +249,10 @@ iris_hfi_gen1_sys_event_notify(struct iris_core *core, void *packet)
 				dev_err(core->dev, "SFR: %.*s\n",
 					min_t(u32, sfr_sz - sizeof(u32), 256), sfr_msg);
 		}
+	} else {
+		dev_err(core->dev, "sys event notify (event:%x, session id:%x, data1:%x, data2:%x)\n",
+			pkt->event_id, pkt->shdr.session_id, pkt->event_data1,
+			pkt->event_data2);
 	}
 
 	iris_core_trigger_sys_error(core);
