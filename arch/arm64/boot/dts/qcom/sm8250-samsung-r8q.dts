@@ -115,6 +115,18 @@
 	};
 };
 
+/* QCE/BAM is TZ-managed on Samsung SM8250; keeping it disabled allows
+ * mc_virt and aggre2_noc interconnects to complete icc_sync_state so
+ * DDR/LLCC scale dynamically via icc-bwmon.
+ */
+&cryptobam {
+	status = "disabled";
+};
+
+&crypto {
+	status = "disabled";
+};
+
 /* SE5 has its FIFO interface disabled by firmware -- i2c5 is GPI-DMA-only. */
 &gpi_dma0 {
 	status = "okay";
