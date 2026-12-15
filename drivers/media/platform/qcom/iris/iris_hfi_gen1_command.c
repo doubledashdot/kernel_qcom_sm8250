@@ -195,12 +195,14 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 
 	if (inst->domain == DECODER) {
 		if (inst->state == IRIS_INST_STREAMING) {
-			if (V4L2_TYPE_IS_OUTPUT(plane))
+			if (V4L2_TYPE_IS_OUTPUT(plane) ||
+			    !(inst->sub_state & IRIS_INST_SUB_DRC))
 				flush_type = HFI_FLUSH_ALL;
 			else if (V4L2_TYPE_IS_CAPTURE(plane))
 				flush_type = HFI_FLUSH_OUTPUT;
 
-			reinit_completion(&inst->flush_completion);
+			if (!inst->flush_responses_pending)
+				reinit_completion(&inst->flush_completion);
 
 			flush_pkt.shdr.hdr.size = sizeof(struct hfi_session_flush_pkt);
 			flush_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FLUSH;
@@ -212,7 +214,9 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 				inst->flush_responses_pending++;
 				ret = iris_wait_for_session_response(inst, true);
 			}
-		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
+		} else if (inst->state != IRIS_INST_ERROR &&
+			   core->state == IRIS_CORE_INIT &&
+			   (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES)) {
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
 			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
@@ -229,6 +233,12 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			iris_unqueue_internal_buffers(inst);
 			iris_inst_change_sub_state(inst, IRIS_INST_SUB_LOAD_RESOURCES, 0);
 
+			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+						 VB2_BUF_STATE_ERROR);
+			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+						 VB2_BUF_STATE_ERROR);
+		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
+			iris_unqueue_internal_buffers(inst);
 			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
 						 VB2_BUF_STATE_ERROR);
 			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
