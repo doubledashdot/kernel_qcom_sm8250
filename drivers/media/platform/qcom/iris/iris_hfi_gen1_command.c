@@ -226,6 +226,7 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
 
+			iris_unqueue_internal_buffers(inst);
 			iris_inst_change_sub_state(inst, IRIS_INST_SUB_LOAD_RESOURCES, 0);
 
 			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
@@ -250,6 +251,7 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
 
+			iris_unqueue_internal_buffers(inst);
 			iris_inst_change_sub_state(inst, IRIS_INST_SUB_LOAD_RESOURCES, 0);
 		}
 
