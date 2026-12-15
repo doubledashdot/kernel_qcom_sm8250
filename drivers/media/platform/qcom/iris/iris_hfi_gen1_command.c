@@ -142,10 +142,17 @@ static void iris_hfi_gen1_packet_session_cmd(struct iris_inst *inst,
 static int iris_hfi_gen1_session_close(struct iris_inst *inst)
 {
 	struct hfi_session_pkt packet;
+	int ret;
 
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SYS_SESSION_END);
 
-	return iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
+	ret = iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
+	if (inst->domain == DECODER)
+		dev_info(inst->core->dev,
+			 "iris-life inst=%08x op=end state=%u send=%d caller=%pS\n",
+			 inst->session_id, inst->state, ret, __builtin_return_address(0));
+
+	return ret;
 }
 
 static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)
@@ -212,12 +219,20 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 				inst->flush_responses_pending++;
 				ret = iris_wait_for_session_response(inst, true);
 			}
+			if (ret)
+				dev_err(core->dev,
+					"iris-life inst=%08x op=flush plane=%u pending=%u ret=%d\n",
+					inst->session_id, plane,
+					inst->flush_responses_pending, ret);
 		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
 			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
+			if (ret)
+				dev_err(core->dev, "iris-life inst=%08x op=stop ret=%d\n",
+					inst->session_id, ret);
 
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt,
