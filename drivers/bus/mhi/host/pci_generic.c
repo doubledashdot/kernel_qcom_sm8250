@@ -15,6 +15,7 @@
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
@@ -1166,6 +1167,7 @@ struct mhi_pci_device {
 	struct mhi_controller mhi_cntrl;
 	struct pci_saved_state *pci_state;
 	struct work_struct recovery_work;
+	struct wakeup_source *recovery_ws;
 	struct timer_list health_check_timer;
 	unsigned long status;
 	bool no_m3;
@@ -1338,6 +1340,8 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 
 	dev_warn(&pdev->dev, "device recovery started\n");
 
+	__pm_stay_awake(mhi_pdev->recovery_ws);
+
 	if (!pdev->is_virtfn)
 		timer_delete(&mhi_pdev->health_check_timer);
 
@@ -1371,7 +1375,7 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (!pdev->is_virtfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
-	return;
+	goto out_relax;
 
 err_unprepare:
 	mhi_unprepare_after_power_down(mhi_cntrl);
@@ -1379,6 +1383,8 @@ err_try_reset:
 	err = pci_try_reset_function(pdev);
 	if (err)
 		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
+out_relax:
+	__pm_relax(mhi_pdev->recovery_ws);
 }
 
 static void health_check(struct timer_list *t)
@@ -1535,6 +1541,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (err)
 		return err;
 
+	mhi_pdev->recovery_ws = wakeup_source_register(&pdev->dev,
+						       dev_name(&pdev->dev));
+
 	/* MHI bus does not power up the controller by default */
 	err = mhi_prepare_for_power_up(mhi_cntrl);
 	if (err) {
@@ -1568,6 +1577,8 @@ err_unprepare:
 	mhi_unprepare_after_power_down(mhi_cntrl);
 err_unregister:
 	mhi_unregister_controller(mhi_cntrl);
+	wakeup_source_unregister(mhi_pdev->recovery_ws);
+	mhi_pdev->recovery_ws = NULL;
 
 	return err;
 }
@@ -1583,6 +1594,8 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
 	cancel_work_sync(&mhi_pdev->recovery_work);
+	wakeup_source_unregister(mhi_pdev->recovery_ws);
+	mhi_pdev->recovery_ws = NULL;
 
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
@@ -1727,7 +1740,10 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 	if (!pdev->is_virtfn)
 		timer_delete(&mhi_pdev->health_check_timer);
 
-	cancel_work_sync(&mhi_pdev->recovery_work);
+	if (work_busy(&mhi_pdev->recovery_work)) {
+		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+		return -EBUSY;
+	}
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 			mhi_cntrl->ee != MHI_EE_AMSS)
