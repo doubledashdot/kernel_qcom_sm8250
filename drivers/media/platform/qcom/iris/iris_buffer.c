@@ -558,6 +558,11 @@ static int iris_create_internal_buffer(struct iris_inst *inst,
 	}
 
 	list_add_tail(&buffer->list, &buffers->list);
+	if (inst->domain == DECODER)
+		dev_info(core->dev,
+			 "iris-iova alloc inst=%08x type=%u idx=%u addr=%pad size=%zu queued=%u\n",
+			 inst->session_id, buffer->type, buffer->index, &buffer->device_addr,
+			 buffer->buffer_size, !!(buffer->attr & BUF_ATTR_QUEUED));
 
 	return 0;
 }
@@ -672,6 +677,11 @@ void iris_destroy_internal_buffer(struct iris_inst *inst, struct iris_buffer *bu
 	struct iris_core *core = inst->core;
 
 	list_del(&buffer->list);
+	if (inst->domain == DECODER)
+		dev_info(core->dev,
+			 "iris-iova free inst=%08x type=%u idx=%u addr=%pad size=%zu queued=%u\n",
+			 inst->session_id, buffer->type, buffer->index, &buffer->device_addr,
+			 buffer->buffer_size, !!(buffer->attr & BUF_ATTR_QUEUED));
 	dma_free_attrs(core->dev, buffer->buffer_size, buffer->kvaddr,
 		       buffer->device_addr, buffer->dma_attrs);
 	kfree(buffer);

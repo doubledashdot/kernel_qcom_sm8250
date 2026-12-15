@@ -89,12 +89,31 @@ exit:
 	return ret;
 }
 
+static void iris_log_vb2_buffer(struct vb2_buffer *vb2, const char *action)
+{
+	struct iris_inst *inst = vb2_get_drv_priv(vb2->vb2_queue);
+	struct iris_buffer *buf = to_iris_buffer(to_vb2_v4l2_buffer(vb2));
+
+	if (inst->domain == DECODER)
+		dev_info(inst->core->dev,
+			 "iris-iova %s inst=%08x type=%u idx=%u addr=%pad size=%lu queued=%u\n",
+			 action, inst->session_id, iris_v4l2_type_to_driver(vb2->type),
+			 vb2->index, &buf->device_addr, vb2_plane_size(vb2, 0),
+			 !!(buf->attr & BUF_ATTR_QUEUED));
+}
+
+void iris_vb2_buf_cleanup(struct vb2_buffer *vb2)
+{
+	iris_log_vb2_buffer(vb2, "cleanup");
+}
+
 int iris_vb2_buf_init(struct vb2_buffer *vb2)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb2);
 	struct iris_buffer *buf = to_iris_buffer(vbuf);
 
 	buf->device_addr = vb2_dma_contig_plane_dma_addr(vb2, 0);
+	iris_log_vb2_buffer(vb2, "init");
 
 	return 0;
 }

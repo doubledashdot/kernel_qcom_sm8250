@@ -155,6 +155,13 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 		inst->crop.height = event.height;
 	}
 
+	dev_info(core->dev,
+		 "iris-seq inst=%08x codec=%p4cc fmt=%p4cc input=%ux%u cap=%ux%u stride=%u size=%u fw_min=%u progressive=%u\n",
+		 inst->session_id, &inst->codec, &pixmp_op->pixelformat,
+		 event.width, event.height, pixmp_op->width, pixmp_op->height,
+		 pixmp_op->plane_fmt[0].bytesperline, pixmp_op->plane_fmt[0].sizeimage,
+		 event.buf_count, event.pic_struct);
+
 	switch (inst->codec) {
 	case V4L2_PIX_FMT_H264:
 	case V4L2_PIX_FMT_HEVC:
