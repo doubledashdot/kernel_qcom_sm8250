@@ -240,6 +240,10 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	return ret;
 
 error:
+	if (inst->domain == DECODER)
+		dev_err(inst->core->dev,
+			"iris-life inst=%08x op=streamon codec=%p4cc plane=%u state=%u ret=%d\n",
+			inst->session_id, &inst->codec, q->type, inst->state, ret);
 	iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_QUEUED);
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
 	mutex_unlock(&inst->lock);
