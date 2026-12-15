@@ -418,14 +418,6 @@ static bool iris_vdec_reuse_input_buffers(struct iris_inst *inst)
 	return true;
 }
 
-static int iris_vdec_input_error(struct iris_inst *inst, const char *step, int ret)
-{
-	dev_err(inst->core->dev, "iris-life inst=%08x op=input step=%s ret=%d\n",
-		inst->session_id, step, ret);
-
-	return ret;
-}
-
 int iris_vdec_streamon_input(struct iris_inst *inst)
 {
 	const u32 plane = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
@@ -433,35 +425,31 @@ int iris_vdec_streamon_input(struct iris_inst *inst)
 
 	ret = iris_set_properties(inst, plane);
 	if (ret)
-		return iris_vdec_input_error(inst, "properties", ret);
+		return ret;
 
 	ret = iris_alloc_and_queue_persist_bufs(inst, BUF_PERSIST);
 	if (ret)
-		return iris_vdec_input_error(inst, "persist", ret);
+		return ret;
 
 	iris_get_internal_buffers(inst, plane);
 
 	if (!iris_vdec_reuse_input_buffers(inst)) {
 		ret = iris_destroy_dequeued_internal_buffers(inst, plane);
 		if (ret)
-			return iris_vdec_input_error(inst, "destroy", ret);
+			return ret;
 
 		ret = iris_create_internal_buffers(inst, plane);
 		if (ret)
-			return iris_vdec_input_error(inst, "create", ret);
+			return ret;
 	}
 
 	ret = iris_queue_internal_buffers(inst, plane);
 	if (ret)
-		return iris_vdec_input_error(inst, "queue", ret);
+		return ret;
 
 	inst->frame_counter = 0;
 
-	ret = iris_process_streamon_input(inst);
-	if (ret)
-		return iris_vdec_input_error(inst, "start", ret);
-
-	return 0;
+	return iris_process_streamon_input(inst);
 }
 
 int iris_vdec_streamon_output(struct iris_inst *inst)

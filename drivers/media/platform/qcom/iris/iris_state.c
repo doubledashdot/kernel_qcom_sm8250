@@ -53,14 +53,8 @@ int iris_inst_change_state(struct iris_inst *inst,
 	if (inst->state == request_state)
 		return 0;
 
-	if (request_state == IRIS_INST_ERROR) {
-		if (inst->domain == DECODER)
-			dev_err(inst->core->dev,
-				"iris-life inst=%08x op=error from=%u sub=%x pending=%u caller=%pS\n",
-				inst->session_id, inst->state, inst->sub_state,
-				inst->flush_responses_pending, __builtin_return_address(0));
+	if (request_state == IRIS_INST_ERROR)
 		goto change_state;
-	}
 
 	if (!iris_allow_inst_state_change(inst, request_state))
 		return -EINVAL;

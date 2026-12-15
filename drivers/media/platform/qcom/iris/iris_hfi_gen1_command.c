@@ -142,17 +142,10 @@ static void iris_hfi_gen1_packet_session_cmd(struct iris_inst *inst,
 static int iris_hfi_gen1_session_close(struct iris_inst *inst)
 {
 	struct hfi_session_pkt packet;
-	int ret;
 
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SYS_SESSION_END);
 
-	ret = iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
-	if (inst->domain == DECODER)
-		dev_info(inst->core->dev,
-			 "iris-life inst=%08x op=end state=%u send=%d caller=%pS\n",
-			 inst->session_id, inst->state, ret, __builtin_return_address(0));
-
-	return ret;
+	return iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
 }
 
 static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)
@@ -221,11 +214,6 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 				inst->flush_responses_pending++;
 				ret = iris_wait_for_session_response(inst, true);
 			}
-			if (ret)
-				dev_err(core->dev,
-					"iris-life inst=%08x op=flush plane=%u pending=%u ret=%d\n",
-					inst->session_id, plane,
-					inst->flush_responses_pending, ret);
 		} else if (inst->state != IRIS_INST_ERROR &&
 			   core->state == IRIS_CORE_INIT &&
 			   (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES)) {
@@ -234,9 +222,6 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
-			if (ret)
-				dev_err(core->dev, "iris-life inst=%08x op=stop ret=%d\n",
-					inst->session_id, ret);
 
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt,
@@ -343,17 +328,6 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 {
 	struct hfi_session_fill_buffer_pkt op_pkt;
-
-	if (inst->domain == DECODER) {
-		u32 need = iris_get_buffer_size(inst, buf->type);
-
-		if (buf->buffer_size < need || buf->data_offset > buf->buffer_size - need)
-			dev_warn_ratelimited(inst->core->dev,
-					     "iris-short inst=%08x type=%u idx=%u addr=%pad size=%zu offset=%u need=%u sub=%x\n",
-					     inst->session_id, buf->type, buf->index,
-					     &buf->device_addr, buf->buffer_size,
-					     buf->data_offset, need, inst->sub_state);
-	}
 
 	op_pkt.shdr.hdr.size = sizeof(struct hfi_session_fill_buffer_pkt);
 	op_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FILL_BUFFER;
