@@ -680,6 +680,14 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		packet->shdr.hdr.size += sizeof(*en);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_BUFFER_ALLOC_MODE: {
+		struct hfi_buffer_alloc_mode *in = pdata, *mode = prop_data;
+
+		mode->type = in->type;
+		mode->mode = in->mode;
+		packet->shdr.hdr.size += sizeof(*mode);
+		break;
+	}
 	case HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL: {
 		struct hfi_buffer_size_actual *in = pdata, *sz = prop_data;
 
@@ -1173,6 +1181,24 @@ static int iris_hfi_gen1_set_frame_rate(struct iris_inst *inst, u32 plane)
 	return hfi_gen1_set_property(inst, ptype, &frate, sizeof(frate));
 }
 
+static int iris_hfi_gen1_set_alloc_mode(struct iris_inst *inst, u32 plane)
+{
+	const u32 ptype = HFI_PROPERTY_PARAM_BUFFER_ALLOC_MODE;
+	struct hfi_buffer_alloc_mode mode;
+	int ret;
+
+	mode.type = HFI_BUFFER_OUTPUT;
+	mode.mode = HFI_BUFFER_MODE_DYNAMIC;
+
+	ret = hfi_gen1_set_property(inst, ptype, &mode, sizeof(mode));
+	if (ret || !iris_split_mode_enabled(inst))
+		return ret;
+
+	mode.type = HFI_BUFFER_OUTPUT2;
+
+	return hfi_gen1_set_property(inst, ptype, &mode, sizeof(mode));
+}
+
 static int iris_hfi_gen1_set_stride(struct iris_inst *inst, u32 plane)
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO;
@@ -1218,6 +1244,8 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 			iris_hfi_gen1_set_sufficient_seqchange},
 		{HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL,
 			iris_hfi_gen1_set_bufsize},
+		{HFI_PROPERTY_PARAM_BUFFER_ALLOC_MODE,
+			iris_hfi_gen1_set_alloc_mode},
 	};
 
 	static const struct iris_hfi_prop_type_handle vdec_prop_type_handle_out_arr[] = {
@@ -1233,6 +1261,8 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 			iris_hfi_gen1_set_multistream},
 		{HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL,
 			iris_hfi_gen1_set_bufsize},
+		{HFI_PROPERTY_PARAM_BUFFER_ALLOC_MODE,
+			iris_hfi_gen1_set_alloc_mode},
 	};
 
 	static const struct iris_hfi_prop_type_handle venc_prop_type_handle_inp_arr[] = {

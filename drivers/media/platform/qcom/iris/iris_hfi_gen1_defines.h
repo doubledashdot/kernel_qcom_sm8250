@@ -65,6 +65,7 @@
 #define HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL				0x201001
 #define HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO	0x201002
 #define HFI_PROPERTY_PARAM_BUFFER_ALLOC_MODE				0x201008
+#define HFI_BUFFER_MODE_DYNAMIC						0x1000003
 #define HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL				0x20100c
 
 #define HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS		0x202001
@@ -336,6 +337,11 @@ struct hfi_session_release_buffer_pkt {
 struct hfi_buffer_info {
 	u32 buffer_addr;
 	u32 extradata_addr;
+};
+
+struct hfi_buffer_alloc_mode {
+	u32 type;
+	u32 mode;
 };
 
 struct hfi_msg_event_notify_pkt {
