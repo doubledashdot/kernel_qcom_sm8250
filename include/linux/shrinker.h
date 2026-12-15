@@ -2,8 +2,6 @@
 #ifndef _LINUX_SHRINKER_H
 #define _LINUX_SHRINKER_H
 
-#include <linux/rwsem.h>
-
 /*
  * This struct is used to pass information from page reclaim to the shrinkers.
  * We consolidate the values for easier extention later.
@@ -71,7 +69,7 @@ struct shrinker {
 
 	/* These are for internal use */
 	struct list_head list;
-#ifdef CONFIG_MEMCG
+#ifdef CONFIG_MEMCG_KMEM
 	/* ID in shrinker_idr */
 	int id;
 #endif
@@ -82,18 +80,12 @@ struct shrinker {
 
 	/* objs pending delete, per node */
 	atomic_long_t *nr_deferred;
-	struct rw_semaphore del_rwsem;
 };
 #define DEFAULT_SEEKS 2 /* A good number if you don't know better. */
 
 /* Flags */
 #define SHRINKER_NUMA_AWARE	(1 << 0)
 #define SHRINKER_MEMCG_AWARE	(1 << 1)
-/*
- * It just makes sense when the shrinker is also MEMCG_AWARE for now,
- * non-MEMCG_AWARE shrinker should not have this flag set.
- */
-#define SHRINKER_NONSLAB	(1 << 2)
 
 extern int prealloc_shrinker(struct shrinker *shrinker);
 extern void register_shrinker_prepared(struct shrinker *shrinker);
