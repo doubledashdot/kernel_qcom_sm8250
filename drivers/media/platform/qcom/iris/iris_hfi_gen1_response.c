@@ -518,6 +518,23 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 
 	buf->attr &= ~BUF_ATTR_QUEUED;
 	buf->attr |= BUF_ATTR_DEQUEUED;
+
+	if (buf->type == BUF_DPB) {
+		if (inst->state == IRIS_INST_STREAMING &&
+		    !inst->flush_responses_pending &&
+		    !iris_drc_pending(inst) &&
+		    !iris_drain_pending(inst) &&
+		    !(buf->attr & BUF_ATTR_PENDING_RELEASE) &&
+		    !(hfi_flags & HFI_BUFFERFLAG_EOS)) {
+			buf->data_offset = 0;
+			buf->data_size = 0;
+			buf->flags = 0;
+			buf->attr &= ~BUF_ATTR_DEQUEUED;
+			iris_queue_buffer(inst, buf);
+		}
+		return;
+	}
+
 	buf->attr |= BUF_ATTR_BUFFER_DONE;
 
 	if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
