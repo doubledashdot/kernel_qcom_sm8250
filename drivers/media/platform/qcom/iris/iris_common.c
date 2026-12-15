@@ -243,10 +243,6 @@ int iris_session_streamoff(struct iris_inst *inst, u32 plane)
 	return 0;
 
 error:
-	if (inst->domain == DECODER)
-		dev_err(inst->core->dev,
-			"iris-life inst=%08x op=streamoff plane=%u state=%u sub=%x ret=%d\n",
-			inst->session_id, plane, inst->state, inst->sub_state, ret);
 	iris_kill_session(inst);
 	iris_flush_deferred_buffers(inst, buffer_type);
 
