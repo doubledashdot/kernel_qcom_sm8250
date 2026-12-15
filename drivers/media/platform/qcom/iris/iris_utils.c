@@ -6,6 +6,7 @@
 #include <linux/pm_runtime.h>
 #include <media/v4l2-mem2mem.h>
 
+#include "iris_core.h"
 #include "iris_instance.h"
 #include "iris_utils.h"
 
@@ -76,11 +77,14 @@ int iris_wait_for_session_response(struct iris_inst *inst, bool is_flush)
 
 	mutex_unlock(&inst->lock);
 	ret = wait_for_completion_timeout(done, msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
-	mutex_lock(&inst->lock);
 	if (!ret) {
+		/* Schedule sys_error_handler so a silent firmware hang resets the core. */
+		iris_core_trigger_sys_error(inst->core);
+		mutex_lock(&inst->lock);
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		return -ETIMEDOUT;
 	}
+	mutex_lock(&inst->lock);
 
 	if (inst->state == IRIS_INST_ERROR)
 		return -EIO;
