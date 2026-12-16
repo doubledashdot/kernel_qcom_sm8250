@@ -194,7 +194,7 @@ static void iris_kill_session(struct iris_inst *inst)
 	if (!inst->session_id)
 		return;
 
-	if (inst->state != IRIS_INST_ERROR && inst->core->state == IRIS_CORE_INIT)
+	if (inst->core->state == IRIS_CORE_INIT)
 		hfi_ops->session_close(inst);
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
 }
