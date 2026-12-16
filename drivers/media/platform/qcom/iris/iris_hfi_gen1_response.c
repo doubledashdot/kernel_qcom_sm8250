@@ -304,10 +304,8 @@ static void iris_hfi_gen1_sys_init_done(struct iris_core *core, void *packet)
 {
 	struct hfi_msg_sys_init_done_pkt *pkt = packet;
 
-	if (pkt->error_type != HFI_ERR_NONE) {
-		core->state = IRIS_CORE_ERROR;
-		return;
-	}
+	if (pkt->error_type != HFI_ERR_NONE)
+		WRITE_ONCE(core->state, IRIS_CORE_ERROR);
 
 	complete(&core->core_init_done);
 }
