@@ -400,7 +400,7 @@ static bool iris_vdec_reuse_input_buffers(struct iris_inst *inst)
 	struct iris_buffer *bin, *scratch;
 
 	if (inst->core->iris_platform_data != &sm8250_data ||
-	    inst->codec != V4L2_PIX_FMT_H264 || inst->state != IRIS_INST_INIT ||
+	    inst->state != IRIS_INST_INIT ||
 	    inst->sub_state || fw != &iris_hfi_gen1_data ||
 	    fw->dec_ip_int_buf_tbl_size != 2 ||
 	    fw->dec_ip_int_buf_tbl[0] != BUF_BIN ||
