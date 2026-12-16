@@ -137,6 +137,6 @@ struct iris_core {
 
 int iris_core_init(struct iris_core *core);
 bool iris_core_deinit(struct iris_core *core, bool only_on_error);
-void iris_core_trigger_sys_error(struct iris_core *core);
+void iris_core_trigger_sys_error(struct iris_core *core, struct iris_inst *inst);
 
 #endif
