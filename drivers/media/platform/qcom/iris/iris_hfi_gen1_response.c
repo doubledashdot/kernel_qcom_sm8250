@@ -226,22 +226,18 @@ static void iris_hfi_gen1_event_seq_changed(struct iris_inst *inst,
 }
 
 static void
-iris_hfi_gen1_sys_event_notify(struct iris_core *core, void *packet)
+iris_hfi_gen1_sys_error(struct iris_core *core, struct hfi_msg_event_notify_pkt *pkt)
 {
-	struct hfi_msg_event_notify_pkt *pkt = packet;
+	dev_err(core->dev, "sys error (type: %x, session id:%x, data1:%x, data2:%x)\n",
+		pkt->event_id, pkt->shdr.session_id, pkt->event_data1,
+		pkt->event_data2);
+	if (core->sfr_vaddr) {
+		u32 sfr_sz = *((u32 *)core->sfr_vaddr);
+		char *sfr_msg = (char *)core->sfr_vaddr + sizeof(u32);
 
-	if (pkt->event_id == HFI_EVENT_SYS_ERROR) {
-		dev_err(core->dev, "sys error (type: %x, session id:%x, data1:%x, data2:%x)\n",
-			pkt->event_id, pkt->shdr.session_id, pkt->event_data1,
-			pkt->event_data2);
-		if (core->sfr_vaddr) {
-			u32 sfr_sz = *((u32 *)core->sfr_vaddr);
-			char *sfr_msg = (char *)core->sfr_vaddr + sizeof(u32);
-
-			if (sfr_sz > sizeof(u32) && sfr_msg[0])
-				dev_err(core->dev, "SFR: %.*s\n",
-					min_t(u32, sfr_sz - sizeof(u32), 256), sfr_msg);
-		}
+		if (sfr_sz > sizeof(u32) && sfr_msg[0])
+			dev_err(core->dev, "SFR: %.*s\n",
+				min_t(u32, sfr_sz - sizeof(u32), 256), sfr_msg);
 	}
 
 	iris_core_trigger_sys_error(core);
@@ -275,10 +271,21 @@ iris_hfi_gen1_event_session_error(struct iris_inst *inst, struct hfi_msg_event_n
 	}
 }
 
-static void iris_hfi_gen1_session_event_notify(struct iris_inst *inst, void *packet)
+static void
+iris_hfi_gen1_event_notify(struct iris_core *core, struct hfi_msg_event_notify_pkt *pkt)
 {
-	struct hfi_msg_event_notify_pkt *pkt = packet;
+	struct iris_inst *inst;
 
+	if (pkt->event_id == HFI_EVENT_SYS_ERROR) {
+		iris_hfi_gen1_sys_error(core, pkt);
+		return;
+	}
+
+	inst = iris_get_instance(core, pkt->shdr.session_id);
+	if (!inst)
+		return;
+
+	mutex_lock(&inst->lock);
 	switch (pkt->event_id) {
 	case HFI_EVENT_SESSION_ERROR:
 		iris_hfi_gen1_event_session_error(inst, pkt);
@@ -289,6 +296,8 @@ static void iris_hfi_gen1_session_event_notify(struct iris_inst *inst, void *pac
 	default:
 		break;
 	}
+	mutex_unlock(&inst->lock);
+	iris_inst_put(inst);
 }
 
 static void iris_hfi_gen1_sys_init_done(struct iris_core *core, void *packet)
@@ -735,17 +744,7 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 		iris_hfi_gen1_sys_property_info(core, hdr);
 		break;
 	case HFI_MSG_EVENT_NOTIFY:
-		pkt = (struct hfi_session_pkt *)hdr;
-		inst = iris_get_instance(core, pkt->shdr.session_id);
-		if (inst) {
-			mutex_lock(&inst->lock);
-			iris_hfi_gen1_session_event_notify(inst, hdr);
-			mutex_unlock(&inst->lock);
-			iris_inst_put(inst);
-		} else {
-			iris_hfi_gen1_sys_event_notify(core, hdr);
-		}
-
+		iris_hfi_gen1_event_notify(core, response);
 		break;
 	default:
 		pkt = (struct hfi_session_pkt *)hdr;
