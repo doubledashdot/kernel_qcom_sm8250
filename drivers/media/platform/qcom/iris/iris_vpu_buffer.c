@@ -2580,15 +2580,21 @@ static u32 internal_buffer_count(struct iris_inst *inst,
 
 static inline int iris_vpu_dpb_count(struct iris_inst *inst)
 {
+	u32 count;
+
 	if (inst->codec == V4L2_PIX_FMT_AV1)
 		return 11;
 
-	if (iris_split_mode_enabled(inst)) {
-		return inst->fw_min_count ?
-			inst->fw_min_count : inst->buffers[BUF_OUTPUT].min_count;
-	}
+	if (!iris_split_mode_enabled(inst))
+		return 0;
 
-	return 0;
+	count = inst->fw_min_count ?: inst->buffers[BUF_OUTPUT].min_count;
+	/* Gen1 needs the VP9 DPB minimum before the first sequence change. */
+	if (inst->codec == V4L2_PIX_FMT_VP9 &&
+	    inst->core->iris_firmware_data == &iris_hfi_gen1_data)
+		count = max_t(u32, count, VP9_MIN_DPB_COUNT_GEN1);
+
+	return count;
 }
 
 int iris_vpu_buf_count(struct iris_inst *inst, enum iris_buffer_type buffer_type)
