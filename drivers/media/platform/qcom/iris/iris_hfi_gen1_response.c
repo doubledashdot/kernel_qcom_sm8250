@@ -161,7 +161,7 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 		inst->fw_min_count = max_t(u32, event.buf_count, 18);
 		break;
 	case V4L2_PIX_FMT_VP9:
-		inst->fw_min_count = max_t(u32, event.buf_count, 11);
+		inst->fw_min_count = max_t(u32, event.buf_count, VP9_MIN_DPB_COUNT_GEN1);
 		break;
 	default:
 		inst->fw_min_count = event.buf_count;
