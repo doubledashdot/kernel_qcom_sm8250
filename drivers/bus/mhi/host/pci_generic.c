@@ -1161,6 +1161,7 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
 enum mhi_pci_device_status {
 	MHI_PCI_DEV_STARTED,
 	MHI_PCI_DEV_SUSPENDED,
+	MHI_PCI_DEV_IN_ERR,
 };
 
 struct mhi_pci_device {
@@ -1336,7 +1337,12 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 						       recovery_work);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	bool locked = false;
 	int err;
+
+	if (pci_dev_is_disconnected(pdev) || pci_channel_offline(pdev) ||
+	    test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
+		return;
 
 	dev_warn(&pdev->dev, "device recovery started\n");
 
@@ -1346,6 +1352,18 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 		timer_delete(&mhi_pdev->health_check_timer);
 
 	pm_runtime_forbid(&pdev->dev);
+
+	/*
+	 * Coordinate with PCI AER/slot reset (and pci_remove) without blocking
+	 * if the PCI device lock is already held by an active reset/unplug.
+	 */
+	if (!pci_dev_trylock(pdev))
+		goto out_relax;
+	locked = true;
+
+	if (pci_dev_is_disconnected(pdev) || pci_channel_offline(pdev) ||
+	    test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
+		goto out_unlock;
 
 	/* Clean up MHI state */
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
@@ -1364,7 +1382,8 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (err)
 		goto err_try_reset;
 
-	err = mhi_sync_power_up(mhi_cntrl);
+	err = mhi_pdev->no_m3 ? mhi_async_power_up(mhi_cntrl) :
+				mhi_sync_power_up(mhi_cntrl);
 	if (err)
 		goto err_unprepare;
 
@@ -1375,14 +1394,24 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (!pdev->is_virtfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
-	goto out_relax;
+	goto out_unlock;
 
 err_unprepare:
 	mhi_unprepare_after_power_down(mhi_cntrl);
 err_try_reset:
-	err = pci_try_reset_function(pdev);
-	if (err)
-		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
+	if (locked) {
+		pci_dev_unlock(pdev);
+		locked = false;
+	}
+	if (!pci_dev_is_disconnected(pdev) && !pci_channel_offline(pdev) &&
+	    !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status)) {
+		err = pci_try_reset_function(pdev);
+		if (err)
+			dev_err(&pdev->dev, "Recovery failed: %d\n", err);
+	}
+out_unlock:
+	if (locked)
+		pci_dev_unlock(pdev);
 out_relax:
 	__pm_relax(mhi_pdev->recovery_ws);
 }
@@ -1462,9 +1491,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		 */
 		pci_d3cold_disable(pdev);
 		pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
-		pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S |
-					     PCIE_LINK_STATE_L1 |
-					     PCIE_LINK_STATE_CLKPM);
+		pci_disable_link_state(pdev, PCIE_LINK_STATE_ALL);
 	}
 
 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
@@ -1663,7 +1690,8 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
 		return;
 	}
 
-	err = mhi_sync_power_up(mhi_cntrl);
+	err = mhi_pdev->no_m3 ? mhi_async_power_up(mhi_cntrl) :
+				mhi_sync_power_up(mhi_cntrl);
 	if (err) {
 		dev_err(&pdev->dev, "failed to power up MHI controller\n");
 		mhi_unprepare_after_power_down(mhi_cntrl);
@@ -1683,29 +1711,43 @@ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
 
 	dev_err(&pdev->dev, "PCI error detected, state = %u\n", state);
 
-	if (state == pci_channel_io_perm_failure)
+	set_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status);
+
+	if (state == pci_channel_io_perm_failure) {
+		if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+			mhi_power_down(mhi_cntrl, false);
+			mhi_unprepare_after_power_down(mhi_cntrl);
+		}
 		return PCI_ERS_RESULT_DISCONNECT;
+	}
 
 	/* Clean up MHI state */
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, false);
 		mhi_unprepare_after_power_down(mhi_cntrl);
-	} else {
+	} else if (state != pci_channel_io_frozen) {
 		/* Nothing to do */
+		clear_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status);
 		return PCI_ERS_RESULT_RECOVERED;
 	}
 
-	pci_disable_device(pdev);
+	if (pci_is_enabled(pdev))
+		pci_disable_device(pdev);
 
 	return PCI_ERS_RESULT_NEED_RESET;
 }
 
 static pci_ers_result_t mhi_pci_slot_reset(struct pci_dev *pdev)
 {
+	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
+
 	if (pci_enable_device(pdev)) {
 		dev_err(&pdev->dev, "Cannot re-enable PCI device after reset.\n");
 		return PCI_ERS_RESULT_DISCONNECT;
 	}
+
+	if (mhi_pdev->no_m3)
+		pci_disable_link_state(pdev, PCIE_LINK_STATE_ALL);
 
 	return PCI_ERS_RESULT_RECOVERED;
 }
@@ -1716,6 +1758,7 @@ static void mhi_pci_io_resume(struct pci_dev *pdev)
 
 	dev_err(&pdev->dev, "PCI slot reset done\n");
 
+	clear_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status);
 	queue_work(system_long_wq, &mhi_pdev->recovery_work);
 }
 
