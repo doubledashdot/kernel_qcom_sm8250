@@ -972,7 +972,13 @@ static void max77705_usbc_host_poll_work(struct work_struct *work)
 			       (cc_stat == CCSTAT_UFP &&
 				((bc & BC_STATUS_VBUSDET) || (pd1 & BIT(6))));
 
-		if (cc_stat == CCSTAT_DFP && !host_sdp && (bc & BC_STATUS_VBUSDET)) {
+		/* BC1.2 detection can finish after the initial role decision. */
+		if (host_sdp && usbc->last_role == USB_ROLE_HOST &&
+		    (cc_stat == CCSTAT_DFP || cc_stat == CCSTAT_UFP) &&
+		    !(pd1 & PD_STATUS1_DATAROLE) && !usbc->dp_svid)
+			queue_work(usbc->wq, &usbc->attach_work);
+
+		if (cc_stat == CCSTAT_DFP && (bc & BC_STATUS_VBUSDET)) {
 			if (!usbc->vbus_suppressed || usbc->vbus_enabled) {
 				usbc->vbus_suppressed = true;
 				max77705_usbc_set_vbus(usbc, false);
