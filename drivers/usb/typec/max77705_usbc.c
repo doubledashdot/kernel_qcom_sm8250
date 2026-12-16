@@ -719,6 +719,14 @@ static void max77705_usbc_apply_input_limit(struct max77705_usbc *usbc,
 	max77705_usbc_set_input_limit(usbc, ua);
 }
 
+static bool max77705_usbc_is_host_sdp(unsigned int bc)
+{
+	u8 chgtyp = FIELD_GET(BC_STATUS_CHGTYP, bc);
+
+	return (bc & BC_STATUS_VBUSDET) &&
+	       (chgtyp == CHGTYP_SDP || chgtyp == CHGTYP_CDP);
+}
+
 static void max77705_usbc_attach_work(struct work_struct *work)
 {
 	struct max77705_usbc *usbc =
@@ -727,6 +735,7 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 	unsigned long flags;
 	bool saw_disconnect = false;
 	bool pin_flipped;
+	bool host_sdp;
 	u8 chgtyp, prchgtyp, cc_stat, cc_pin;
 	int ret;
 
@@ -774,10 +783,12 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 		usbc->cc1_status = cc1;
 	}
 
+	host_sdp = max77705_usbc_is_host_sdp(bc);
+
 	if (usbc->port && cc_stat != CCSTAT_NONE) {
 		enum typec_orientation orient = TYPEC_ORIENTATION_NONE;
 
-		if (cc_stat == CCSTAT_DFP)
+		if (cc_stat == CCSTAT_DFP && !host_sdp)
 			orient = TYPEC_ORIENTATION_NORMAL;
 		else if (cc_pin == CCPIN_CC1)
 			orient = TYPEC_ORIENTATION_NORMAL;
@@ -811,7 +822,13 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 		}
 	}
 
-	if (cc_stat == CCSTAT_DFP) {
+	/*
+	 * On boot or DRP links, MAX77705 can report CCSTAT_DFP while a PC host
+	 * is already driving VBUS and BC1.2 SDP/CDP on D+/D-. Keep DWC3 in
+	 * device mode instead of host mode so UDC and ADB remain available.
+	 */
+	if (cc_stat == CCSTAT_DFP &&
+	    (!host_sdp || (pd1 & PD_STATUS1_DATAROLE) || usbc->dp_svid)) {
 		bool ext_vbus = !!(bc & BC_STATUS_VBUSDET) || usbc->pd_active;
 
 		if (ext_vbus) {
@@ -857,7 +874,7 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 		usbc->bc_valid = true;
 	}
 
-	if (cc_stat == CCSTAT_UFP) {
+	if (cc_stat == CCSTAT_UFP || (cc_stat == CCSTAT_DFP && host_sdp)) {
 		bool pd_dfp = !!(pd1 & PD_STATUS1_DATAROLE);
 
 		if (pd_dfp) {
@@ -878,7 +895,7 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 			usbc->dp_id_sent = true;
 			max77705_usbc_vdm_send_discover_id(usbc);
 		}
-		if (!(bc & BC_STATUS_VBUSDET) &&
+		if (cc_stat == CCSTAT_UFP && !(bc & BC_STATUS_VBUSDET) &&
 		    pd_dfp && !usbc->pr_swap_tried)
 			queue_delayed_work(usbc->wq, &usbc->pr_swap_work,
 					   msecs_to_jiffies(1200));
@@ -886,6 +903,10 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 			cancel_delayed_work(&usbc->pr_swap_work);
 		queue_delayed_work(usbc->wq, &usbc->host_poll_work,
 				   msecs_to_jiffies(400));
+	} else if (host_sdp) {
+		cancel_delayed_work(&usbc->host_poll_work);
+		cancel_delayed_work(&usbc->pr_swap_work);
+		max77705_usbc_set_role(usbc, USB_ROLE_DEVICE);
 	} else {
 		cancel_delayed_work(&usbc->host_poll_work);
 		cancel_delayed_work(&usbc->pr_swap_work);
@@ -946,11 +967,12 @@ static void max77705_usbc_host_poll_work(struct work_struct *work)
 
 	if (!regmap_read(usbc->regmap, USBC_REG_PD_STATUS1, &pd1) &&
 	    !regmap_read(usbc->regmap, USBC_REG_BC_STATUS, &bc)) {
-		bool can_vdm = (cc_stat == CCSTAT_DFP) ||
+		bool host_sdp = max77705_usbc_is_host_sdp(bc);
+		bool can_vdm = (cc_stat == CCSTAT_DFP && !host_sdp) ||
 			       (cc_stat == CCSTAT_UFP &&
 				((bc & BC_STATUS_VBUSDET) || (pd1 & BIT(6))));
 
-		if (cc_stat == CCSTAT_DFP && (bc & BC_STATUS_VBUSDET)) {
+		if (cc_stat == CCSTAT_DFP && !host_sdp && (bc & BC_STATUS_VBUSDET)) {
 			if (!usbc->vbus_suppressed || usbc->vbus_enabled) {
 				usbc->vbus_suppressed = true;
 				max77705_usbc_set_vbus(usbc, false);
@@ -972,7 +994,8 @@ static void max77705_usbc_host_poll_work(struct work_struct *work)
 				dev_info(usbc->dev, "Retrying VDM DISCOVER_ID\n");
 				max77705_usbc_vdm_send_discover_id(usbc);
 			}
-		} else if (usbc->pd_active && !(pd1 & PD_STATUS1_DATAROLE) &&
+		} else if (!host_sdp && usbc->pd_active &&
+			   !(pd1 & PD_STATUS1_DATAROLE) &&
 			   !usbc->dr_swap_tried && !usbc->dp_svid &&
 			   usbc->pd_active_jiffies &&
 			   time_after(jiffies, usbc->pd_active_jiffies + msecs_to_jiffies(600))) {
