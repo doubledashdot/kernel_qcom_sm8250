@@ -12,9 +12,15 @@
 #include "iris_state.h"
 #include "iris_vpu_common.h"
 
-void iris_core_deinit(struct iris_core *core)
+bool iris_core_deinit(struct iris_core *core, bool only_on_error)
 {
 	int ret;
+
+	guard(mutex)(&core->init_lock);
+
+	/* A failed boot may already have unwound before recovery runs. */
+	if (only_on_error && READ_ONCE(core->state) != IRIS_CORE_ERROR)
+		return false;
 
 	ret = pm_runtime_resume_and_get(core->dev);
 
@@ -34,6 +40,8 @@ void iris_core_deinit(struct iris_core *core)
 
 	if (!ret)
 		pm_runtime_put_sync(core->dev);
+
+	return true;
 }
 
 /**
@@ -61,17 +69,12 @@ static int iris_wait_for_system_response(struct iris_core *core)
 {
 	int ret;
 
-	if (core->state == IRIS_CORE_ERROR)
-		return -EIO;
-
 	ret = wait_for_completion_timeout(&core->core_init_done,
 					  msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
-	if (!ret) {
-		iris_core_trigger_sys_error(core);
+	if (!ret)
 		return -ETIMEDOUT;
-	}
 
-	return 0;
+	return READ_ONCE(core->state) == IRIS_CORE_INIT ? 0 : -EIO;
 }
 
 int iris_core_init(struct iris_core *core)
@@ -79,15 +82,18 @@ int iris_core_init(struct iris_core *core)
 	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
 	int ret;
 
+	guard(mutex)(&core->init_lock);
+
 	mutex_lock(&core->lock);
 	if (core->state == IRIS_CORE_INIT) {
 		ret = 0;
 		goto exit;
 	} else if (core->state == IRIS_CORE_ERROR) {
-		ret = -EINVAL;
-		goto error;
+		ret = -EIO;
+		goto exit;
 	}
 
+	reinit_completion(&core->core_init_done);
 	core->state = IRIS_CORE_INIT;
 
 	ret = iris_hfi_queues_init(core);
@@ -122,12 +128,19 @@ int iris_core_init(struct iris_core *core)
 
 	mutex_unlock(&core->lock);
 
-	return iris_wait_for_system_response(core);
+	ret = iris_wait_for_system_response(core);
+	if (!ret)
+		return 0;
 
+	mutex_lock(&core->lock);
 error_unload_fw:
 	iris_fw_unload(core);
 error_power_off:
+	core->state = IRIS_CORE_DEINIT;
+	/* The IRQ thread needs core->lock while power-off waits for it. */
+	mutex_unlock(&core->lock);
 	iris_vpu_power_off(core);
+	mutex_lock(&core->lock);
 error_queue_deinit:
 	iris_hfi_queues_deinit(core);
 error:
