@@ -271,8 +271,15 @@ static void iris_sys_error_handler(struct work_struct *work)
 	struct iris_core *core =
 			container_of(work, struct iris_core, sys_error_handler.work);
 
-	if (iris_core_deinit(core, true))
-		iris_core_init(core);
+	if (!iris_core_deinit(core, true))
+		return;
+
+	/* Deinit dropped its runtime PM reference before firmware restart. */
+	if (pm_runtime_resume_and_get(core->dev) < 0)
+		return;
+
+	iris_core_init(core);
+	pm_runtime_put_autosuspend(core->dev);
 }
 
 static int iris_probe(struct platform_device *pdev)
