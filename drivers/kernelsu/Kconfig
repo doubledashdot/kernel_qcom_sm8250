@@ -14,7 +14,7 @@ config KSU_HACK_ARM64_BRANCH_LINK
 	depends on KSU
 	depends on ARM64 && KALLSYMS
 	depends on !KSU_TAMPER_SYSCALL_TABLE
-	default n
+	default y
 	help
 	  Opportunistically attempts to provide faster sucompat by scanning kernel text
 	  and overwriting caller's branch insn ('b' or 'bl') directly to our hooks,
@@ -28,7 +28,7 @@ config KSU_TAMPER_SYSCALL_TABLE
 	bool "tamper sys_call_table for sucompat + sys_reboot"
 	depends on KSU
 	depends on (ARM || ARM64)
-	default y
+	default n
 	help
 	  Use a high-performance syscall table hijacking method demonstrated on zx2c4's
 	  kernel-assisted-superuser. Replaces sys_reboot, sys_execve, sys_newfstatat,
@@ -42,7 +42,7 @@ config KSU_DISABLE_32BIT_HOOKS
 	depends on KSU
 	depends on 64BIT && COMPAT
 	depends on (KSU_TAMPER_SYSCALL_TABLE || KSU_HACK_ARM64_BRANCH_LINK)
-	default n
+	default y
 	help
 	  Skips hooking 32-bit syscalls (compat_sys_call_table). Mostly useful for zygote64-only devices.
 	  Author assumes you know what you're doing, __builtin_assume(!!&user_brain).
@@ -77,7 +77,7 @@ config KSU_HOSTSREDIRECT
 config KSU_ENABLE_FULL_UID_CHECKS
 	bool "perform full uid checks (reduced performance)"
 	depends on KSU
-	default n
+	default y
 	help
 	  Validate every non-root UID against the allowlist. When disabled, only shell (2000)
 	  is checked. Recommended for permissive selinux / seccomp disabled scenarios.
