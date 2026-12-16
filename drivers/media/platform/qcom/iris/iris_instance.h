@@ -55,6 +55,7 @@ struct iris_hfi_session_ops;
  * @tss: timestamp metadata
  * @metadata_idx: index for metadata buffer
  * @codec: codec type
+ * @fw_reset: session invalidated by firmware teardown, protected by core->lock
  * @session_closed: true once session close has been issued to firmware
  * @last_buffer_dequeued: a flag to indicate that last buffer is sent by driver
  * @last_buf_ns: start time of received input buffer for current one second FPS window
@@ -104,6 +105,7 @@ struct iris_inst {
 	struct iris_ts_metadata		tss[VIDEO_MAX_FRAME];
 	u32				metadata_idx;
 	u32				codec;
+	bool				fw_reset;
 	bool				session_closed;
 	bool				last_buffer_dequeued;
 	u64				last_buf_ns;
