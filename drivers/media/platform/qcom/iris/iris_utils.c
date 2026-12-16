@@ -79,7 +79,7 @@ int iris_wait_for_session_response(struct iris_inst *inst, bool is_flush)
 	ret = wait_for_completion_timeout(done, msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
 	if (!ret) {
 		/* Schedule sys_error_handler so a silent firmware hang resets the core. */
-		iris_core_trigger_sys_error(inst->core);
+		iris_core_trigger_sys_error(inst->core, inst);
 		mutex_lock(&inst->lock);
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		return -ETIMEDOUT;
