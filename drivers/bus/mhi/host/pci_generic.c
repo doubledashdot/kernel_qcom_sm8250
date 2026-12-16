@@ -1167,7 +1167,7 @@ enum mhi_pci_device_status {
 struct mhi_pci_device {
 	struct mhi_controller mhi_cntrl;
 	struct pci_saved_state *pci_state;
-	struct work_struct recovery_work;
+	struct delayed_work recovery_work;
 	struct wakeup_source *recovery_ws;
 	struct timer_list health_check_timer;
 	unsigned long status;
@@ -1334,36 +1334,34 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
 static void mhi_pci_recovery_work(struct work_struct *work)
 {
 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
-						       recovery_work);
+						       recovery_work.work);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
-	bool locked = false;
 	int err;
 
-	if (pci_dev_is_disconnected(pdev) || pci_channel_offline(pdev) ||
-	    test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
+	if (pci_channel_offline(pdev) || test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
 		return;
+
+	/*
+	 * AER queues recovery before dropping the device lock. Blocking here
+	 * would deadlock with remove, which cancels this work under that lock.
+	 */
+	if (!pci_dev_trylock(pdev)) {
+		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work,
+				   msecs_to_jiffies(100));
+		return;
+	}
+
+	__pm_stay_awake(mhi_pdev->recovery_ws);
+	if (pci_channel_offline(pdev) || test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
+		goto out_unlock;
 
 	dev_warn(&pdev->dev, "device recovery started\n");
 
-	__pm_stay_awake(mhi_pdev->recovery_ws);
-
 	if (!pdev->is_virtfn)
-		timer_delete(&mhi_pdev->health_check_timer);
+		timer_delete_sync(&mhi_pdev->health_check_timer);
 
 	pm_runtime_forbid(&pdev->dev);
-
-	/*
-	 * Coordinate with PCI AER/slot reset (and pci_remove) without blocking
-	 * if the PCI device lock is already held by an active reset/unplug.
-	 */
-	if (!pci_dev_trylock(pdev))
-		goto out_relax;
-	locked = true;
-
-	if (pci_dev_is_disconnected(pdev) || pci_channel_offline(pdev) ||
-	    test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
-		goto out_unlock;
 
 	/* Clean up MHI state */
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
@@ -1399,21 +1397,14 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 err_unprepare:
 	mhi_unprepare_after_power_down(mhi_cntrl);
 err_try_reset:
-	if (locked) {
-		pci_dev_unlock(pdev);
-		locked = false;
-	}
-	if (!pci_dev_is_disconnected(pdev) && !pci_channel_offline(pdev) &&
-	    !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status)) {
-		err = pci_try_reset_function(pdev);
+	if (!pci_channel_offline(pdev) && !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status)) {
+		err = pci_reset_function_locked(pdev);
 		if (err)
 			dev_err(&pdev->dev, "Recovery failed: %d\n", err);
 	}
 out_unlock:
-	if (locked)
-		pci_dev_unlock(pdev);
-out_relax:
 	__pm_relax(mhi_pdev->recovery_ws);
+	pci_dev_unlock(pdev);
 }
 
 static void health_check(struct timer_list *t)
@@ -1423,12 +1414,13 @@ static void health_check(struct timer_list *t)
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
-			test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
+	    test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status) ||
+	    test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
 		return;
 
 	if (!mhi_pci_is_alive(mhi_cntrl)) {
 		dev_err(mhi_cntrl->cntrl_dev, "Device died\n");
-		queue_work(system_long_wq, &mhi_pdev->recovery_work);
+		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 		return;
 	}
 
@@ -1501,7 +1493,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!mhi_pdev)
 		return -ENOMEM;
 
-	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+	INIT_DELAYED_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
 
 	if (pdev->is_virtfn && info->vf_config)
 		mhi_cntrl_config = info->vf_config;
@@ -1620,7 +1612,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
-	cancel_work_sync(&mhi_pdev->recovery_work);
+	cancel_delayed_work_sync(&mhi_pdev->recovery_work);
 	wakeup_source_unregister(mhi_pdev->recovery_ws);
 	mhi_pdev->recovery_ws = NULL;
 
@@ -1653,7 +1645,7 @@ static void mhi_pci_reset_prepare(struct pci_dev *pdev)
 	dev_info(&pdev->dev, "reset\n");
 
 	if (!pdev->is_virtfn)
-		timer_delete(&mhi_pdev->health_check_timer);
+		timer_delete_sync(&mhi_pdev->health_check_timer);
 
 	/* Clean up MHI state */
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
@@ -1661,7 +1653,11 @@ static void mhi_pci_reset_prepare(struct pci_dev *pdev)
 		mhi_unprepare_after_power_down(mhi_cntrl);
 	}
 
-	/* cause internal device reset */
+	/* reset_prepare runs before PCI checks whether config space is accessible. */
+	if (pci_channel_offline(pdev) || test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status) ||
+	    !mhi_pci_is_alive(mhi_cntrl))
+		return;
+
 	mhi_soc_reset(mhi_cntrl);
 
 	/* Be sure device reset has been executed */
@@ -1673,6 +1669,9 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
 	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	int err;
+
+	if (pci_channel_offline(pdev) || test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
+		return;
 
 	/* Restore initial known working PCI state */
 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
@@ -1712,6 +1711,8 @@ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
 	dev_err(&pdev->dev, "PCI error detected, state = %u\n", state);
 
 	set_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status);
+	if (!pdev->is_virtfn)
+		timer_delete_sync(&mhi_pdev->health_check_timer);
 
 	if (state == pci_channel_io_perm_failure) {
 		if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
@@ -1747,7 +1748,7 @@ static pci_ers_result_t mhi_pci_slot_reset(struct pci_dev *pdev)
 	}
 
 	if (mhi_pdev->no_m3)
-		pci_disable_link_state(pdev, PCIE_LINK_STATE_ALL);
+		pci_disable_link_state_locked(pdev, PCIE_LINK_STATE_ALL);
 
 	return PCI_ERS_RESULT_RECOVERED;
 }
@@ -1759,7 +1760,7 @@ static void mhi_pci_io_resume(struct pci_dev *pdev)
 	dev_err(&pdev->dev, "PCI slot reset done\n");
 
 	clear_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status);
-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
+	queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 }
 
 static const struct pci_error_handlers mhi_pci_err_handler = {
@@ -1780,13 +1781,13 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
 		return 0;
 
-	if (!pdev->is_virtfn)
-		timer_delete(&mhi_pdev->health_check_timer);
-
-	if (work_busy(&mhi_pdev->recovery_work)) {
+	if (work_busy(&mhi_pdev->recovery_work.work)) {
 		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
 		return -EBUSY;
 	}
+
+	if (!pdev->is_virtfn)
+		timer_delete_sync(&mhi_pdev->health_check_timer);
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 			mhi_cntrl->ee != MHI_EE_AMSS)
@@ -1854,7 +1855,7 @@ err_recovery:
 	 * procedure, trigger the recovery asynchronously to prevent system
 	 * suspend exit delaying.
 	 */
-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
+	queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 	pm_runtime_mark_last_busy(dev);
 
 	return 0;
@@ -1889,7 +1890,9 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
 	 * the intermediate restore kernel reinitializes MHI device with new
 	 * context.
 	 */
-	flush_work(&mhi_pdev->recovery_work);
+	if (!to_pci_dev(dev)->is_virtfn)
+		timer_delete_sync(&mhi_pdev->health_check_timer);
+	cancel_delayed_work_sync(&mhi_pdev->recovery_work);
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
 		mhi_unprepare_after_power_down(mhi_cntrl);
@@ -1903,7 +1906,7 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 
 	/* Reinitialize the device */
-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
+	queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 
 	return 0;
 }
