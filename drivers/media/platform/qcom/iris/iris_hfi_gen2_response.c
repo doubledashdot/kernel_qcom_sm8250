@@ -295,10 +295,8 @@ static int iris_hfi_gen2_handle_system_error(struct iris_core *core,
 static int iris_hfi_gen2_handle_system_init(struct iris_core *core,
 					    struct iris_hfi_packet *pkt)
 {
-	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS)) {
-		core->state = IRIS_CORE_ERROR;
-		return 0;
-	}
+	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS))
+		WRITE_ONCE(core->state, IRIS_CORE_ERROR);
 
 	complete(&core->core_init_done);
 
