@@ -14,6 +14,7 @@
 
 bool iris_core_deinit(struct iris_core *core, bool only_on_error)
 {
+	struct iris_inst *inst;
 	int ret;
 
 	guard(mutex)(&core->init_lock);
@@ -35,6 +36,11 @@ bool iris_core_deinit(struct iris_core *core, bool only_on_error)
 
 		mutex_lock(&core->lock);
 		iris_hfi_queues_deinit(core);
+		list_for_each_entry(inst, &core->instances, list) {
+			inst->fw_reset = true;
+			complete_all(&inst->completion);
+			complete_all(&inst->flush_completion);
+		}
 	}
 	mutex_unlock(&core->lock);
 
@@ -47,13 +53,14 @@ bool iris_core_deinit(struct iris_core *core, bool only_on_error)
 /**
  * iris_core_trigger_sys_error() - mark core/instances errored and schedule recovery
  * @core: iris core context to recover
+ * @inst: session that timed out, or NULL for a firmware system error
  */
-void iris_core_trigger_sys_error(struct iris_core *core)
+void iris_core_trigger_sys_error(struct iris_core *core, struct iris_inst *inst)
 {
 	struct iris_inst *instance;
 
 	mutex_lock(&core->lock);
-	if (core->state == IRIS_CORE_ERROR) {
+	if (core->state != IRIS_CORE_INIT || (inst && inst->fw_reset)) {
 		mutex_unlock(&core->lock);
 		return;
 	}
