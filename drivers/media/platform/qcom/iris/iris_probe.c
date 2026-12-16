@@ -253,7 +253,7 @@ static void iris_remove(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&core->sys_error_handler);
 
-	iris_core_deinit(core);
+	iris_core_deinit(core, false);
 
 	video_unregister_device(core->vdev_dec);
 	video_unregister_device(core->vdev_enc);
@@ -262,6 +262,7 @@ static void iris_remove(struct platform_device *pdev)
 
 	iris_unreserve_iova_region(core->dev, core->iova_state);
 
+	mutex_destroy(&core->init_lock);
 	mutex_destroy(&core->lock);
 }
 
@@ -270,8 +271,8 @@ static void iris_sys_error_handler(struct work_struct *work)
 	struct iris_core *core =
 			container_of(work, struct iris_core, sys_error_handler.work);
 
-	iris_core_deinit(core);
-	iris_core_init(core);
+	if (iris_core_deinit(core, true))
+		iris_core_init(core);
 }
 
 static int iris_probe(struct platform_device *pdev)
@@ -287,6 +288,7 @@ static int iris_probe(struct platform_device *pdev)
 	core->dev = dev;
 
 	core->state = IRIS_CORE_DEINIT;
+	mutex_init(&core->init_lock);
 	mutex_init(&core->lock);
 	init_completion(&core->core_init_done);
 
