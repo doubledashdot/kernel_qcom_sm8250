@@ -31,13 +31,44 @@
 #define DWC3_ALIGN_FRAME(d, n)	(((d)->frame_number + ((d)->interval * (n))) \
 					& ~((d)->interval - 1))
 
-static void dwc3_gadget_set_connected(struct dwc3 *dwc, bool connected)
+static void dwc3_gadget_update_wakelock(struct dwc3 *dwc)
 {
-	dwc->connected = connected;
-	if (connected)
+	if (!dwc->gadget_ws)
+		return;
+
+	if (dwc->connected && !dwc->gadget_detached)
 		__pm_stay_awake(dwc->gadget_ws);
 	else
 		__pm_relax(dwc->gadget_ws);
+}
+
+static void dwc3_gadget_set_connected(struct dwc3 *dwc, bool connected)
+{
+	dwc->connected = connected;
+	dwc3_gadget_update_wakelock(dwc);
+}
+
+void dwc3_gadget_set_detached(struct dwc3 *dwc, bool detached)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	dwc->gadget_detached = detached;
+	dwc3_gadget_update_wakelock(dwc);
+	spin_unlock_irqrestore(&dwc->lock, flags);
+}
+
+static void dwc3_gadget_set_ws(struct dwc3 *dwc, struct wakeup_source *ws)
+{
+	struct wakeup_source *old;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	old = dwc->gadget_ws;
+	dwc->gadget_ws = ws;
+	dwc3_gadget_update_wakelock(dwc);
+	spin_unlock_irqrestore(&dwc->lock, flags);
+	wakeup_source_unregister(old);
 }
 
 /**
@@ -4996,7 +5027,7 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 		goto err5;
 	}
 
-	dwc->gadget_ws = wakeup_source_register(dwc->dev, dev_name(dwc->dev));
+	dwc3_gadget_set_ws(dwc, wakeup_source_register(dwc->dev, dev_name(dwc->dev)));
 
 	if (DWC3_IP_IS(DWC32) && dwc->maximum_speed == USB_SPEED_SUPER_PLUS)
 		dwc3_gadget_set_ssp_rate(dwc->gadget, dwc->max_ssp_rate);
@@ -5038,10 +5069,9 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 		return;
 
 	cancel_work_sync(&dwc->err_recovery_work);
-	wakeup_source_unregister(dwc->gadget_ws);
-	dwc->gadget_ws = NULL;
 	dwc3_enable_susphy(dwc, true);
 	usb_del_gadget(dwc->gadget);
+	dwc3_gadget_set_ws(dwc, NULL);
 	dwc3_gadget_free_endpoints(dwc);
 	usb_put_gadget(dwc->gadget);
 	dma_free_coherent(dwc->sysdev, DWC3_BOUNCE_SIZE, dwc->bounce,

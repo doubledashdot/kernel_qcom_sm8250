@@ -469,6 +469,7 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 	}
 
 	dwc3_pre_set_role(dwc, role);
+	dwc3_gadget_set_detached(dwc, role != USB_ROLE_DEVICE);
 	dwc3_set_mode(dwc, mode);
 	return 0;
 }
