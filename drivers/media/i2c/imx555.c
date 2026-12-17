@@ -150,7 +150,7 @@ static int imx555_s_ctrl(struct v4l2_ctrl *ctrl)
 					 sensor->exposure->default_value);
 	}
 
-	if (!pm_runtime_get_if_in_use(sensor->dev))
+	if (IS_ENABLED(CONFIG_PM) && pm_runtime_get_if_in_use(sensor->dev) <= 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -248,7 +248,9 @@ static int imx555_ctrls_init(struct imx555 *sensor)
 		return dev_err_probe(sensor->dev, ret, "failed to add controls\n");
 	}
 	sensor->subdev.ctrl_handler = &sensor->ctrls;
+	mutex_lock(sensor->ctrls.lock);
 	imx555_update_ctrl_ranges(sensor);
+	mutex_unlock(sensor->ctrls.lock);
 	return 0;
 }
 
@@ -598,22 +600,16 @@ static int imx555_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	/*
-	 * Chip ID from the sensormodule slaveInfo: register 0x0016,
-	 * expected 0x0555, slave address 0x34 (7-bit 0x1a).  Warn
-	 * instead of failing so bring-up can continue with different
-	 * power sequences.
-	 */
 	ret = cci_read(sensor->regmap, CCI_REG16(0x0016), &val, NULL);
-	if (ret)
-		dev_warn(sensor->dev,
-			 "cannot read chip ID (%d); check power/MCLK/address 0x1a\n",
-			 ret);
-	else if (val != 0x0555)
-		dev_warn(sensor->dev, "unexpected chip ID 0x%04llx, expected 0x0555\n",
-			 val);
-	else
-		dev_info(sensor->dev, "IMX555 detected, chip ID 0x0555\n");
+	if (ret) {
+		dev_err_probe(sensor->dev, ret, "failed to read chip ID\n");
+		goto err_power;
+	}
+	if (val != 0x0555) {
+		ret = dev_err_probe(sensor->dev, -ENODEV,
+				    "unexpected chip ID 0x%04llx\n", val);
+		goto err_power;
+	}
 
 	v4l2_i2c_subdev_init(&sensor->subdev, client, &imx555_subdev_ops);
 	sensor->subdev.internal_ops = &imx555_internal_ops;
@@ -626,14 +622,19 @@ static int imx555_probe(struct i2c_client *client)
 	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
 	sensor->subdev.entity.function = MEDIA_ENT_F_CAM_SENSOR;
 	ret = media_entity_pads_init(&sensor->subdev.entity, 1, &sensor->pad);
-	if (ret < 0) {
-		v4l2_ctrl_handler_free(&sensor->ctrls);
-		goto err_power;
-	}
-	sensor->subdev.state_lock = sensor->subdev.ctrl_handler->lock;
-	v4l2_subdev_init_finalize(&sensor->subdev);
+	if (ret < 0)
+		goto err_ctrls;
 
-	pm_runtime_set_active(sensor->dev);
+	sensor->subdev.state_lock = sensor->subdev.ctrl_handler->lock;
+	ret = v4l2_subdev_init_finalize(&sensor->subdev);
+	if (ret)
+		goto err_entity;
+
+	ret = pm_runtime_set_active(sensor->dev);
+	if (ret)
+		goto err_subdev;
+
+
 	pm_runtime_get_noresume(sensor->dev);
 	pm_runtime_enable(sensor->dev);
 
@@ -649,7 +650,12 @@ static int imx555_probe(struct i2c_client *client)
 err_pm:
 	pm_runtime_disable(sensor->dev);
 	pm_runtime_put_noidle(sensor->dev);
+	pm_runtime_set_suspended(sensor->dev);
+err_subdev:
+	v4l2_subdev_cleanup(&sensor->subdev);
+err_entity:
 	media_entity_cleanup(&sensor->subdev.entity);
+err_ctrls:
 	v4l2_ctrl_handler_free(&sensor->ctrls);
 err_power:
 	imx555_power_off(sensor);
