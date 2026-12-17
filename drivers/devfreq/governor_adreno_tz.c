@@ -7,14 +7,13 @@
 #define pr_fmt(fmt) "gov_adreno_tz: " fmt
 
 #include <linux/devfreq.h>
+#include <linux/devfreq-governor.h>
 #include <linux/devfreq/governor_adreno_tz.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/of_platform.h>
 #include <linux/spinlock.h>
-
-#include "governor.h"
 
 static DEFINE_MUTEX(tz_lock);
 static DEFINE_SPINLOCK(sample_lock);
@@ -212,8 +211,10 @@ static int adreno_tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data 
 				   DMA_BIDIRECTIONAL);
 
 	ret = qcom_scm_dcvs_init_v2(paddr, size_pwrlevels, version);
-	if (!ret)
-		priv->is_64 = true;
+	if (ret)
+		return ret;
+
+	priv->is_64 = true;
 
 	/*
 	 * If context-aware DCVS is not available, or the initialization fails,
@@ -416,15 +417,22 @@ static int adreno_tz_handler(struct devfreq *devfreq,
 	switch (event) {
 	case DEVFREQ_GOV_START:
 		ret = adreno_tz_start(devfreq);
+		if (ret)
+			return ret;
+		devfreq->governor_data = devfreq->data;
 		devfreq_monitor_start(devfreq);
 		break;
 	case DEVFREQ_GOV_STOP:
+		/* The core also calls STOP after a failed START. */
+		if (!devfreq->governor_data)
+			return 0;
+		devfreq->governor_data = NULL;
 		spin_lock(&suspend_lock);
 		suspend_start = 0;
 		spin_unlock(&suspend_lock);
 		adreno_tz_stop(devfreq);
 		devfreq_monitor_stop(devfreq);
-		break;
+		return 0;
 	case DEVFREQ_GOV_SUSPEND:
 		ret = adreno_tz_suspend(devfreq);
 		if (!ret) {

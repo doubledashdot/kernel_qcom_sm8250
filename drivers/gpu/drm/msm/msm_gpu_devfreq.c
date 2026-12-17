@@ -93,8 +93,7 @@ static int msm_devfreq_get_dev_status(struct device *dev,
 	status->total_time = ktime_us_delta(time, df->time);
 	df->time = time;
 
-#warning dont forgetti
-	status->private_data = &gpu->active_submits; //TODO active ctxts
+	status->private_data = &gpu->active_submits;
 
 	if (df->suspended) {
 		mutex_unlock(&df->lock);
@@ -148,7 +147,8 @@ static int msm_configure_adreno_tz_dfgov(struct msm_gpu *gpu)
 	int ret;
 
 	/* Check if our TZ exposes the governor interfaces */
-	if (!qcom_scm_dcvs_core_available())
+	if (!IS_ENABLED(CONFIG_DEVFREQ_GOV_ADRENO_TZ) ||
+	    !qcom_scm_dcvs_core_available())
 		return -EINVAL;
 
 	config = &priv->gpu_devfreq_config.adreno_tz;
@@ -199,19 +199,6 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 	if (!gpu->funcs->gpu_busy)
 		return;
 
-	/* Try to initialize the TZ-based governor */
-	if (!msm_configure_adreno_tz_dfgov(gpu)) {
-		default_gov_name = DEVFREQ_GOV_ADRENO_TZ;
-		gov_config = &priv->gpu_devfreq_config.adreno_tz;
-		msm_devfreq_profile.polling_ms = 10;
-	} else {
-		/* Fall back to simple_ondemand on failure */
-		msm_configure_simple_ondemand_dfgov(gpu);
-		default_gov_name = DEVFREQ_GOV_SIMPLE_ONDEMAND;
-		gov_config = &priv->gpu_devfreq_config.simple_od;
-		msm_devfreq_profile.polling_ms = 50;
-	}
-
 	mutex_init(&df->lock);
 	df->suspended = true;
 
@@ -228,11 +215,34 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 	ret = devfreq_profile_set_freq_table(&gpu->pdev->dev, &msm_devfreq_profile);
 	if (ret) {
 		pr_err("Couldn't populate devfreq freq_table: %d\n", ret);
+		dev_pm_qos_remove_request(&df->boost_freq);
 		return;
+	}
+
+	/* Try to initialize the TZ-based governor */
+	df->use_adreno_tz = !msm_configure_adreno_tz_dfgov(gpu);
+retry:
+	if (df->use_adreno_tz) {
+		default_gov_name = DEVFREQ_GOV_ADRENO_TZ;
+		gov_config = &priv->gpu_devfreq_config.adreno_tz;
+		msm_devfreq_profile.polling_ms = 10;
+	} else {
+		/* Fall back to simple_ondemand on failure */
+		msm_configure_simple_ondemand_dfgov(gpu);
+		default_gov_name = DEVFREQ_GOV_SIMPLE_ONDEMAND;
+		gov_config = &priv->gpu_devfreq_config.simple_od;
+		msm_devfreq_profile.polling_ms = 50;
 	}
 
 	df->devfreq = devm_devfreq_add_device(&gpu->pdev->dev, &msm_devfreq_profile,
 					      default_gov_name, gov_config);
+	if (IS_ERR(df->devfreq) && df->use_adreno_tz) {
+		dev_warn(&gpu->pdev->dev, "Adreno TZ failed (%pe), using simple_ondemand\n",
+			 df->devfreq);
+		df->use_adreno_tz = false;
+		goto retry;
+	}
+
 	if (IS_ERR(df->devfreq)) {
 		DRM_DEV_ERROR(&gpu->pdev->dev, "Couldn't initialize GPU devfreq\n");
 		dev_pm_qos_remove_request(&df->boost_freq);
