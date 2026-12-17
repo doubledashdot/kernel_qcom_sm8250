@@ -76,6 +76,9 @@ struct csid_phy_config {
 struct csid_device;
 
 struct csid_hw_ops {
+	/* Optional receiver statistics before stopping the stream. */
+	void (*log_rx_stats)(struct csid_device *csid);
+
 	/*
 	 * configure_stream - Configures and starts CSID input stream
 	 * @csid: CSID device
