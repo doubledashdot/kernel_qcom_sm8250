@@ -24,13 +24,13 @@ static DEFINE_SPINLOCK(suspend_lock);
 #define DEFAULT_CTX_AWARE_BUSY_PENALTY	12000 /* ns */
 
 /* 5ms to capture up to 3 re-draws per frame for 60fps content. */
-#define TOTAL_TIME_FLOOR		5000 /* ns */
+#define TOTAL_TIME_FLOOR		5000 /* us */
 
 /* BUSY_TIME_FLOOR is 1 ms for the sample to be sent */
-#define BUSY_TIME_FLOOR			1000 /* ns */
+#define BUSY_TIME_FLOOR			1000 /* us */
 
 /* 50ms, larger than any standard frame length, but less than the idle timer. */
-#define BUSY_TIME_CEILING		50000 /* ns */
+#define BUSY_TIME_CEILING		50000 /* us */
 
 static u64 suspend_start;
 static u64 suspend_time;
@@ -262,19 +262,25 @@ static int adreno_tz_get_target_freq(struct devfreq *devfreq,
 	priv->busy_time += status->busy_time;
 
 	if (status->private_data)
-		context_count = *(int *)status->private_data;
+		context_count = READ_ONCE(*(int *)status->private_data);
 
 	/* Update the GPU load statistics */
 	adreno_tz_compute_work_load(status, priv, devfreq);
 
+	if (!status->total_time || priv->total_time < TOTAL_TIME_FLOOR)
+		return 0;
+
 	/*
-	 * Do not waste CPU cycles running this algorithm if the GPU has just
-	 * started, OR if less than TOTAL_TIME_FLOOR time has passed since the
-	 * last run, OR the gpu hasn't been busy for at least BUSY_TIME_FLOOR.
+	 * The GPU starts at its highest OPP. With little or no work the
+	 * busy threshold may never be reached, so retaining the current
+	 * target indefinitely would also retain any previous boost.
 	 */
-	if ((status->total_time == 0) ||
-	    (priv->total_time < TOTAL_TIME_FLOOR) ||
-	    (priv->busy_time < BUSY_TIME_FLOOR)) {
+	if (priv->busy_time < BUSY_TIME_FLOOR) {
+		if (priv->total_time >= devfreq->profile->polling_ms * USEC_PER_MSEC) {
+			*freq = devfreq->profile->freq_table[0];
+			priv->total_time = 0;
+			priv->busy_time = 0;
+		}
 		return 0;
 	}
 
