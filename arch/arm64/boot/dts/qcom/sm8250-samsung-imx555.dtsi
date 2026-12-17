@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Samsung r8q rear wide camera (Sony IMX555) device tree fragment.
+ *
+ * Based on the Omamobile CAMERA-PLAN description of the base DTS node
+ * (github.com/derekross/omamobile device/r8q/CAMERA-PLAN.md section
+ * 8.3.2) and their camera-main.dtso overlay.
+ *
+ * Samsung's pm8150a_l2 and pm8150a_l7 correspond to PM8150L LDO2
+ * and LDO7 on PMIC C. GPIO32 enables the discrete analog supply.
+ */
+
+#include <dt-bindings/clock/qcom,camcc-sm8250.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/media/video-interface-devices.h>
+#include <dt-bindings/media/video-interfaces.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+
+/ {
+	cam1_avdd: cam1-avdd-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_avdd_2p8";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 32 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&apps_rsc {
+	regulators-1 {
+		/* Round the 1.1 V request up to the next 8 mV NLDO step. */
+		vreg_l2c_1p104: ldo2 {
+			regulator-name = "vreg_l2c_1p104";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&tlmm {
+	cam_mclk0_default: cam-mclk0-default-state {
+		pins = "gpio94";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_wide_active: cam-wide-active-state {
+		pins = "gpio73";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&cci0_i2c0 {
+	imx555: camera@1a {
+		compatible = "sony,imx555";
+		reg = <0x1a>;
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
+		avdd-supply = <&cam1_avdd>;
+		dvdd-supply = <&vreg_l2c_1p104>;
+		dovdd-supply = <&vreg_l7c_1p8>;
+
+		reset-gpios = <&tlmm 73 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk0_default &cam_wide_active>;
+
+		orientation = <MEDIA_ORIENTATION_BACK>;
+		rotation = <90>;
+
+		port {
+			imx555_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <0 1 2>;
+				link-frequencies = /bits/ 64 <1745625000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+};
+
+&camss {
+	ports {
+		port@0 {
+			csiphy0_ep: endpoint {
+				data-lanes = <0 1 2>;
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				remote-endpoint = <&imx555_ep>;
+			};
+		};
+	};
+};
