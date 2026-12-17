@@ -13,7 +13,7 @@ description:
   IMX555 sensor is a Sony CMOS image sensor with an active array size of
   4032H x 3024V, as used in the Samsung Galaxy SM8250 Family rear wide
   camera. It is programmable through I2C interface at address 0x1a.
-  Image data is sent through MIPI CSI-2 on 4 data lanes.
+  Image data is sent through MIPI CSI-2 over three C-PHY trios.
 
 allOf:
   - $ref: /schemas/media/video-interface-devices.yaml#
@@ -69,15 +69,18 @@ properties:
         unevaluatedProperties: false
 
         properties:
+          bus-type:
+            const: 1
+
           data-lanes:
             items:
+              - const: 0
               - const: 1
               - const: 2
-              - const: 3
-              - const: 4
           link-frequencies: true
 
         required:
+          - bus-type
           - data-lanes
           - link-frequencies
 
@@ -99,6 +102,7 @@ examples:
   - |
     #include <dt-bindings/clock/qcom,camcc-sm8250.h>
     #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/media/video-interfaces.h>
 
     i2c {
         #address-cells = <1>;
@@ -112,7 +116,7 @@ examples:
             assigned-clock-rates = <19200000>;
 
             avdd-supply = <&cam1_avdd>;
-            dvdd-supply = <&vreg_l2c_1p1>;
+            dvdd-supply = <&vreg_l2c_1p104>;
             dovdd-supply = <&vreg_l7c_1p8>;
 
             reset-gpios = <&tlmm 73 GPIO_ACTIVE_LOW>;
@@ -120,8 +124,9 @@ examples:
             port {
                 endpoint {
                     remote-endpoint = <&csiphy0_ep>;
-                    data-lanes = <1 2 3 4>;
-                    link-frequencies = /bits/ 64 <1197000000>;
+                    bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+                    data-lanes = <0 1 2>;
+                    link-frequencies = /bits/ 64 <1745625000>;
                 };
             };
         };
