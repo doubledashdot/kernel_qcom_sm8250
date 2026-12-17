@@ -995,9 +995,10 @@ config VIDEO_AD5820
 	  It is used for example in Nokia N900 (RX-51).
 
 config VIDEO_AK7375
-	tristate "AK7375 lens voice coil support"
+	tristate "AK7345, AK7375 and AK7377 lens voice coil support"
+	select CRC32
 	help
-	  This is a driver for the AK7375 camera lens voice coil.
+	  This driver supports AK7345, AK7375 and AK7377 lens actuators.
 	  AK7375 is a 12 bit DAC with 120mA output current sink
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
