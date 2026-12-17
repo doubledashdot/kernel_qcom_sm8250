@@ -533,11 +533,17 @@ static int panel_r8q_disable(struct drm_panel *panel)
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 120);
+	msleep(120);
 	if (ctx->variant == R8Q_PANEL_S6E3FC3)
 		s6e3fc3_key_lvl1_off(&dsi_ctx);
 
-	return dsi_ctx.accum_err;
+	if (dsi_ctx.accum_err) {
+		dev_warn(&ctx->dsi->dev, "panel shutdown failed: %d, asserting reset\n",
+			 dsi_ctx.accum_err);
+		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	}
+
+	return 0;
 }
 
 static int panel_r8q_unprepare(struct drm_panel *panel)
