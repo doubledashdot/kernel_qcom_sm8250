@@ -14,6 +14,7 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/moduleparam.h>
 
 #define CSIPHY_3PH_LNn_CFG1(n)			(0x000 + 0x100 * (n))
 #define CSIPHY_3PH_LNn_CFG1_SWI_REC_DLY_PRG	(BIT(7) | BIT(6))
@@ -1148,6 +1149,10 @@ static bool csiphy_is_gen2(u32 version)
 	return ret;
 }
 
+static ushort cphy_settle_count = 11;
+module_param(cphy_settle_count, ushort, 0644);
+MODULE_PARM_DESC(cphy_settle_count, "SM8250 C-PHY settle count applied at stream start");
+
 /*
  * SM8250 CSIPHY v1.2.1 three-phase settings from the Qualcomm camera
  * driver (Copyright (c) 2018-2020, The Linux Foundation).
@@ -1158,6 +1163,7 @@ static void csiphy_sm8250_cphy_enable(struct csiphy_device *csiphy, s64 link_fre
 {
 	void __iomem *base = csiphy->base;
 	u64 bps = div_u64(link_freq * 32, 7);
+	u16 settle = READ_ONCE(cphy_settle_count);
 	unsigned int i;
 
 	writel_relaxed(BIT(1) | BIT(3) | BIT(5), base + 0x814);
@@ -1183,9 +1189,8 @@ static void csiphy_sm8250_cphy_enable(struct csiphy_device *csiphy, s64 link_fre
 		writel_relaxed(0x46, dig + 0x5c);
 		writel_relaxed(0xa0, dig + 0x68);
 		writel_relaxed(0x06, dig + 0x04);
-		/* Default trio settle count at 300 MHz. */
-		writel_relaxed(0x12, dig + 0x0c);
-		writel_relaxed(0, dig + 0x08);
+		writel_relaxed(settle & 0xff, dig + 0x0c);
+		writel_relaxed(settle >> 8, dig + 0x08);
 		writel_relaxed(0x20, dig + 0x14);
 		writel_relaxed(0, dig + 0x50);
 		writel_relaxed(0, dig + 0x88);
