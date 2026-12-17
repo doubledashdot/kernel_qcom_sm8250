@@ -777,6 +777,9 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			return -ENOLINK;
 	}
 
+	if (!enable && csid->phy.cphy && csid->res->hw_ops->log_rx_stats)
+		csid->res->hw_ops->log_rx_stats(csid);
+
 	if (csid->phy.need_vc_update) {
 		csid->res->hw_ops->configure_stream(csid, enable);
 		csid->phy.need_vc_update = false;
