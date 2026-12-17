@@ -502,6 +502,7 @@ static bool android_profile_allowed(struct file *file, struct cgroup *cgrp,
 #ifdef CONFIG_ANDROID_CGROUP_PROFILES
 	enum {
 		AID_SYSTEM = 1000,
+		AID_NFC = 1027,
 		AID_LMKD = 1069,
 		AID_APP_START = 10000,
 		AID_SDK_SANDBOX_PROCESS_END = 29999,
@@ -526,7 +527,8 @@ static bool android_profile_allowed(struct file *file, struct cgroup *cgrp,
 		return false;
 
 	if (!(appid >= AID_APP_START && appid <= AID_SDK_SANDBOX_PROCESS_END) &&
-	    appid < AID_ISOLATED_START && !(uid == AID_LMKD && target == AID_SYSTEM))
+	    appid < AID_ISOLATED_START && !(uid == AID_LMKD && target == AID_SYSTEM) &&
+	    !(uid == AID_SYSTEM && target == AID_NFC))
 		return false;
 
 	return file_ns_capable(file, &init_user_ns, CAP_SYS_NICE) &&
