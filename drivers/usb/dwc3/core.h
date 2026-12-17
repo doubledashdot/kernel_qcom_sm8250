@@ -1049,6 +1049,8 @@ struct dwc3_glue_ops {
  * @current_otg_role: current role of operation while using the OTG block
  * @desired_otg_role: desired role of operation while using the OTG block
  * @otg_restart_host: flag that OTG controller needs to restart host
+ * @connected: true when we're connected to a host, false otherwise
+ * @gadget_detached: role switch reported no peripheral connection
  * @u1u2: only used on revisions <1.83a for workaround
  * @maximum_speed: maximum speed requested (mainly for testing purposes)
  * @max_ssp_rate: SuperSpeed Plus maximum signaling rate and lane count
@@ -1114,8 +1116,6 @@ struct dwc3_glue_ops {
  * @clear_stall_protocol: endpoint number that requires a delayed status phase
  * @num_hc_interrupters: number of host controller interrupters
  * @hsphy_interface: "utmi" or "ulpi"
- * @connected: true when we're connected to a host, false otherwise
- * @gadget_detached: role switch reported no peripheral connection
  * @softconnect: true when gadget connect is called, false when disconnect runs
  * @delayed_status: true when gadget driver asks for delayed status
  * @ep0_bounced: true when we used bounce buffer
@@ -1286,6 +1286,8 @@ struct dwc3 {
 	u32			current_otg_role;
 	u32			desired_otg_role;
 	bool			otg_restart_host;
+	bool			connected;
+	bool			gadget_detached;
 	u32			u1u2;
 	u32			maximum_speed;
 	u32			gadget_max_speed;
@@ -1389,8 +1391,6 @@ struct dwc3 {
 
 	const char		*hsphy_interface;
 
-	unsigned		connected:1;
-	unsigned		gadget_detached:1;
 	unsigned		softconnect:1;
 	unsigned		delayed_status:1;
 	unsigned		ep0_bounced:1;
