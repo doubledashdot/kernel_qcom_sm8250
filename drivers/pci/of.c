@@ -621,6 +621,10 @@ static void pci_configure_wake_irq(struct pci_dev *pdev, struct gpio_desc *wake)
 
 	irq_type = gpiod_is_active_low(wake) ? IRQ_TYPE_LEVEL_LOW :
 						IRQ_TYPE_LEVEL_HIGH;
+	if (irq_type == IRQ_TYPE_LEVEL_LOW && pci_is_root_bus(pdev->bus) &&
+	    pci_domain_nr(pdev->bus) == 2 && of_machine_is_compatible("samsung,r8q"))
+		irq_type = IRQ_TYPE_EDGE_FALLING;
+
 	ret = irq_set_irq_type(wake_irq, irq_type);
 	if (ret < 0) {
 		dev_pm_clear_wake_irq(&pdev->dev);
