@@ -10,7 +10,9 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
+#include <media/mipi-csi2.h>
 
 #include "camss-csid.h"
 #include "camss-csid-gen2.h"
@@ -116,6 +118,8 @@
 							+ 0x100 * (rdi))
 #define CSID_RDI_IRQ_SUBSAMPLE_PERIOD(rdi)		((csid_is_lite(csid) ? 0x218 : 0x318)\
 							+ 0x100 * (rdi))
+#define CSID_RDI_RPP_HCROP(rdi)		(CSID_RDI_CFG0(rdi) + 0x1c)
+#define CSID_RDI_RPP_VCROP(rdi)		(CSID_RDI_CFG0(rdi) + 0x20)
 #define CSID_RDI_RPP_PIX_DROP_PATTERN(rdi)		((csid_is_lite(csid) ? 0x224 : 0x324)\
 							+ 0x100 * (rdi))
 #define CSID_RDI_RPP_PIX_DROP_PERIOD(rdi)		((csid_is_lite(csid) ? 0x228 : 0x328)\
@@ -260,6 +264,10 @@ static void __csid_configure_testgen(struct csid_device *csid, u8 enable, u8 por
 	writel_relaxed(val, csid->base + CSID_TPG_CTRL);
 }
 
+static bool cphy_raw10_repack = true;
+module_param(cphy_raw10_repack, bool, 0644);
+MODULE_PARM_DESC(cphy_raw10_repack, "Repack SM8250 C-PHY RAW10 through the RDI pixel path");
+
 static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc)
 {
 	/* Source pads matching RDI channels on hardware. Pad 1 -> RDI0, Pad 2 -> RDI1, etc. */
@@ -286,8 +294,24 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
 	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
-	/* note: for non-RDI path, this should be format->decode_format */
-	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
+	if (csid->camss->res->version == CAMSS_8250 && csid->phy.cphy &&
+	    !csid_is_lite(csid) && format->data_type == MIPI_CSI2_DT_RAW10 &&
+	    READ_ONCE(cphy_raw10_repack)) {
+		/*
+		 * Use the Titan 480 single-IFE pixel path. Crop coordinates
+		 * are inclusive. Repack the decoded image so the VFE still
+		 * gets four RAW10 pixels per five bytes.
+		 */
+		writel_relaxed((input_format->width - 1) << 16,
+			       csid->base + CSID_RDI_RPP_HCROP(port));
+		writel_relaxed((input_format->height - 1) << 16,
+			       csid->base + CSID_RDI_RPP_VCROP(port));
+		val |= BIT(RDI_CFG0_CROP_H_EN) | BIT(RDI_CFG0_CROP_V_EN);
+		val |= format->decode_format << RDI_CFG0_DECODE_FORMAT;
+		val |= BIT(RDI_CFG0_PACKING_FORMAT);
+	} else {
+		val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
+	}
 	val |= format->data_type << RDI_CFG0_DATA_TYPE;
 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
 	val |= dt_id << RDI_CFG0_DT_ID;
