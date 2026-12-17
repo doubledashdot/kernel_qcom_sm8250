@@ -4,20 +4,31 @@
 $id: http://devicetree.org/schemas/media/i2c/asahi-kasei,ak7375.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Asahi Kasei Microdevices AK7375 voice coil lens actuator
+title: Asahi Kasei Microdevices AK73xx voice coil lens actuators
 
 maintainers:
   - Tianshu Qiu <tian.shu.qiu@intel.com>
 
 description:
-  AK7375 is a voice coil motor (VCM) camera lens actuator that
-  is controlled over I2C.
+  The AK7345, AK7375 and AK7377 are I2C-controlled voice coil motor
+  (VCM) camera lens actuators.
 
 properties:
   compatible:
     enum:
       - asahi-kasei,ak7345
       - asahi-kasei,ak7375
+      - asahi-kasei,ak7377
+
+  nvmem-cells:
+    description: |
+      Samsung autofocus calibration record containing 44 bytes of data
+      followed by their little-endian CRC32. The infinity and 10 cm DAC
+      codes are little-endian 32-bit words at offsets 4 and 16.
+    maxItems: 1
+
+  nvmem-cell-names:
+    const: samsung,af-calibration
 
   reg:
     maxItems: 1
@@ -33,6 +44,19 @@ required:
   - reg
   - vdd-supply
   - vio-supply
+
+dependencies:
+  nvmem-cells: [nvmem-cell-names]
+  nvmem-cell-names: [nvmem-cells]
+
+if:
+  properties:
+    compatible:
+      const: asahi-kasei,ak7377
+else:
+  properties:
+    nvmem-cells: false
+    nvmem-cell-names: false
 
 additionalProperties: false
 
