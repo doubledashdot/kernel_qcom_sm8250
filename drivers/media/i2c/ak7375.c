@@ -39,6 +39,7 @@ struct ak73xx_chipdef {
 	 * I2C messages.
 	 */
 	u16 power_delay_us;
+	u16 active_delay_us;
 };
 
 static const struct ak73xx_chipdef ak7345_cdef = {
@@ -80,6 +81,7 @@ static const struct ak73xx_chipdef ak7377_cdef = {
 	.ctrl_steps	= 8,
 	.ctrl_delay_us	= 1000,
 	.power_delay_us	= 12000,
+	.active_delay_us = 3000,
 };
 
 static const char * const ak7375_supply_names[] = {
@@ -390,6 +392,10 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
 		return ret;
 	}
+
+	/* The AK7377 NACKs position writes while leaving standby. */
+	if (cdef->active_delay_us)
+		usleep_range(cdef->active_delay_us, cdef->active_delay_us + 500);
 
 	for (val = ak7375_dev->focus->val % cdef->ctrl_steps;
 	     val <= ak7375_dev->focus->val;
