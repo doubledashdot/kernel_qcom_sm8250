@@ -143,7 +143,9 @@ static int iris_hfi_gen1_session_close(struct iris_inst *inst)
 {
 	struct hfi_session_pkt packet;
 
-	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SYS_SESSION_END);
+	iris_hfi_gen1_packet_session_cmd(inst, &packet,
+				       inst->state == IRIS_INST_ERROR ?
+				       HFI_CMD_SYS_SESSION_ABORT : HFI_CMD_SYS_SESSION_END);
 
 	return iris_hfi_queue_cmd_write(inst, &packet, packet.shdr.hdr.size);
 }
