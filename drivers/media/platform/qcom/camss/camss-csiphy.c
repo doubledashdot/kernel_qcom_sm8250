@@ -158,22 +158,24 @@ static int csiphy_set_clock_rates_legacy(struct csiphy_device *csiphy)
 			u64 min_rate = link_freq / 4;
 			long round_rate;
 
-			camss_add_clock_margin(&min_rate);
-
-			for (j = 0; j < clock->nfreqs; j++)
-				if (min_rate < clock->freq[j])
-					break;
-
-			if (j == clock->nfreqs) {
-				dev_err(dev,
-					"Pixel clock is too high for CSIPHY\n");
-				return -EINVAL;
-			}
-
-			/* if sensor pixel clock is not available */
-			/* set highest possible CSIPHY clock rate */
-			if (min_rate == 0)
+			/*
+			 * SM8250 C-PHY has fixed RX and timer clocks. Only
+			 * D-PHY needs the byte clock derived from link_freq.
+			 */
+			if (csiphy->cfg.csi2->lane_cfg.cphy || !min_rate) {
 				j = clock->nfreqs - 1;
+			} else {
+				camss_add_clock_margin(&min_rate);
+
+				for (j = 0; j < clock->nfreqs; j++)
+					if (min_rate < clock->freq[j])
+						break;
+
+				if (j == clock->nfreqs) {
+					dev_err(dev, "Pixel clock is too high for CSIPHY\n");
+					return -EINVAL;
+				}
+			}
 
 			round_rate = clk_round_rate(clock->clk, clock->freq[j]);
 			if (round_rate < 0) {
