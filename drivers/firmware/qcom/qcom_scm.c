@@ -1401,7 +1401,8 @@ int qcom_scm_dcvs_init_ca_v2(phys_addr_t addr, size_t size)
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_init_ca_v2);
 
-int qcom_scm_dcvs_update(int level, s64 total_time, s64 busy_time)
+int qcom_scm_dcvs_update(int level, s64 total_time, s64 busy_time,
+			 int *level_offset)
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_DCVS,
@@ -1415,14 +1416,16 @@ int qcom_scm_dcvs_update(int level, s64 total_time, s64 busy_time)
 	struct qcom_scm_res res;
 	int ret;
 
-
 	ret = qcom_scm_call_atomic(__scm->dev, &desc, &res);
+	if (!ret)
+		*level_offset = (s32)res.result[0];
 
-	return ret ?: res.result[0];
+	return ret;
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_update);
 
-int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time)
+int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time,
+			    int *level_offset)
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_DCVS,
@@ -1437,13 +1440,15 @@ int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time)
 	int ret;
 
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	if (!ret)
+		*level_offset = (s32)res.result[0];
 
-	return ret ?: res.result[0];
+	return ret;
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_update_v2);
 
 int qcom_scm_dcvs_update_ca_v2(int level, s64 total_time, s64 busy_time,
-			       int context_count)
+			       int context_count, int *level_offset)
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_DCVS,
@@ -1459,8 +1464,10 @@ int qcom_scm_dcvs_update_ca_v2(int level, s64 total_time, s64 busy_time,
 	int ret;
 
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	if (!ret)
+		*level_offset = (s32)res.result[0];
 
-	return ret ?: res.result[0];
+	return ret;
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_update_ca_v2);
 
