@@ -83,8 +83,8 @@ int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz, u64 *src,
 			unsigned int dest_cnt);
 
 int qcom_scm_dcvs_reset(void);
-int qcom_scm_dcvs_init_v2(phys_addr_t addr, size_t size, int *version);
-int qcom_scm_dcvs_init_ca_v2(phys_addr_t addr, size_t size);
+int qcom_scm_dcvs_init_v2(const u32 *levels, size_t size, u32 *version);
+int qcom_scm_dcvs_init_ca_v2(const u32 *data, size_t size);
 int qcom_scm_dcvs_update(int level, s64 total_time, s64 busy_time,
 			 int *level_offset);
 int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time,

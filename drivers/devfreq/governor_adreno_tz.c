@@ -9,10 +9,9 @@
 #include <linux/devfreq.h>
 #include <linux/devfreq-governor.h>
 #include <linux/devfreq/governor_adreno_tz.h>
-#include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/firmware/qcom/qcom_scm.h>
-#include <linux/of_platform.h>
+#include <linux/of.h>
 #include <linux/spinlock.h>
 
 static DEFINE_MUTEX(tz_lock);
@@ -21,6 +20,7 @@ static DEFINE_SPINLOCK(suspend_lock);
 
 #define MAX_TZ_VERSION			0
 #define MSM_ADRENO_MAX_PWRLEVELS	16
+#define R8Q_ADRENO_MAX_PWRLEVELS	10
 #define DEFAULT_CTX_AWARE_BUSY_PENALTY	12000 /* ns */
 
 /* 5ms to capture up to 3 re-draws per frame for 60fps content. */
@@ -161,41 +161,19 @@ static int scm_update_entry(int level, s64 total_time, s64 busy_time,
 	return qcom_scm_dcvs_update(level, total_time, busy_time, level_offset);
 }
 
-/**
- * adreno_tz_init_ca() - Configure the context-aware algos within the adreno_tz
- * 			 devfreq governor
- * @dev: Pointer to the device that owns the devfreq instance
- * @priv: Pointer to the governor private data
- */
-static int adreno_tz_init_ca(struct device *dev,
-			     struct devfreq_msm_adreno_tz_data *priv)
+static int adreno_tz_init_ca(struct devfreq_msm_adreno_tz_data *priv)
 {
-	u8 *tz_buf __free(kfree_sensitive);
-	unsigned int tz_ca_data[2];
-	phys_addr_t paddr;
+	const u32 data[] = {
+		priv->ctxt_aware_target_pwrlevel,
+		DEFAULT_CTX_AWARE_BUSY_PENALTY,
+	};
 
-	/* Set data for TZ */
-	tz_ca_data[0] = priv->ctxt_aware_target_pwrlevel;
-	tz_ca_data[1] = DEFAULT_CTX_AWARE_BUSY_PENALTY; /* This is *technically* configurable */
-
-	tz_buf = kzalloc(PAGE_ALIGN(sizeof(tz_ca_data)), GFP_KERNEL);
-	if (!tz_buf)
-		return -ENOMEM;
-	memcpy(tz_buf, tz_ca_data, sizeof(tz_ca_data));
-
-	paddr = virt_to_phys(tz_buf);
-	dma_sync_single_for_device(dev, paddr, PAGE_ALIGN(sizeof(tz_ca_data)),
-				   DMA_BIDIRECTIONAL);
-
-	return qcom_scm_dcvs_init_ca_v2(paddr, sizeof(tz_ca_data));
+	return qcom_scm_dcvs_init_ca_v2(data, sizeof(data));
 }
 
-static int adreno_tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data *priv,
-			  unsigned int *tz_pwrlevels, u32 size_pwrlevels,
-			  unsigned int *version, u32 size_version)
+static int adreno_tz_init(struct devfreq_msm_adreno_tz_data *priv,
+			  const u32 *levels, size_t size, u32 *version)
 {
-	u8 *tz_buf __free(kfree_sensitive);
-	phys_addr_t paddr;
 	int ret;
 
 	if (!qcom_scm_dcvs_core_available()) {
@@ -203,16 +181,7 @@ static int adreno_tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data 
 		return -EINVAL;
 	}
 
-	tz_buf = kzalloc(PAGE_ALIGN(size_pwrlevels), GFP_KERNEL);
-	if (!tz_buf)
-		return -ENOMEM;
-	memcpy(tz_buf, tz_pwrlevels, size_pwrlevels);
-
-	paddr = virt_to_phys(tz_buf);
-	dma_sync_single_for_device(dev, paddr, PAGE_ALIGN(size_pwrlevels),
-				   DMA_BIDIRECTIONAL);
-
-	ret = qcom_scm_dcvs_init_v2(paddr, size_pwrlevels, version);
+	ret = qcom_scm_dcvs_init_v2(levels, size, version);
 	if (ret)
 		return ret;
 
@@ -229,7 +198,7 @@ static int adreno_tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data 
 		return 0;
 	}
 
-	ret = adreno_tz_init_ca(dev, priv);
+	ret = adreno_tz_init_ca(priv);
 	if (ret) {
 		pr_err("Context-aware DCVS init failed\n");
 		priv->ctxt_aware_enable = false;
@@ -335,15 +304,21 @@ static int adreno_tz_get_target_freq(struct devfreq *devfreq,
  */
 static int adreno_tz_start(struct devfreq *devfreq)
 {
-	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1] = { 0 };
+	u32 tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1] = { 0 };
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 	struct devfreq_dev_profile *profile = devfreq->profile;
-	unsigned int version;
+	unsigned int max_levels = MSM_ADRENO_MAX_PWRLEVELS;
+	u32 version;
+	size_t size;
 	int i, ret;
 
-	if (profile->max_state >= ARRAY_SIZE(tz_pwrlevels)) {
-		pr_err("Power level array is too long (%d > %d)\n",
-		       profile->max_state, MSM_ADRENO_MAX_PWRLEVELS);
+	/* Samsung's r8q firmware interface uses a count and ten slots. */
+	if (of_machine_is_compatible("samsung,r8q"))
+		max_levels = R8Q_ADRENO_MAX_PWRLEVELS;
+
+	if (profile->max_state > max_levels) {
+		pr_err("Power level array is too long (%u > %u)\n",
+		       profile->max_state, max_levels);
 		return -EINVAL;
 	}
 
@@ -354,11 +329,11 @@ static int adreno_tz_start(struct devfreq *devfreq)
 	/* The first element holds the number of entries */
 	tz_pwrlevels[0] = profile->max_state;
 
-	ret = adreno_tz_init(&devfreq->dev, priv,
-			     tz_pwrlevels, sizeof(tz_pwrlevels),
-			     &version, sizeof(version));
+	size = (max_levels + 1) * sizeof(*tz_pwrlevels);
+	ret = adreno_tz_init(priv, tz_pwrlevels, size, &version);
 	if (ret) {
-		pr_err("adreno_tz_init failed with: %d\n", ret);
+		pr_err("DCVS init failed for %u levels (%zu bytes): %d\n",
+		       profile->max_state, size, ret);
 		return ret;
 	} else if (version > MAX_TZ_VERSION) {
 		pr_err("TZ governor v%d is not supported!\n", version);
