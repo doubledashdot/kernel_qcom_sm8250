@@ -438,6 +438,14 @@ static const struct mhi_channel_config mhi_r8q_sdx55_channels[] = {
 	MHI_CHANNEL_CONFIG_DL(33, "DUN", 64, 0),
 	MHI_CHANNEL_CONFIG_UL_FP(34, "FIREHOSE", 32, 0),
 	MHI_CHANNEL_CONFIG_DL_FP(35, "FIREHOSE", 32, 0),
+	{
+		.num = 80,
+		.name = "AUDIO_VOICE_0",
+		.num_elements = 1,
+		.dir = DMA_FROM_DEVICE,
+		.ee_mask = BIT(MHI_EE_AMSS),
+		.offload_channel = true,
+	},
 	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 128, 2),
 	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 128, 3),
 };
