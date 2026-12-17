@@ -4673,17 +4673,18 @@ static const struct parent_dev_ops vfe_parent_dev_ops = {
 
 /*
  * camss_parse_endpoint_node - Parse port endpoint node
- * @dev: CAMSS device
+ * @camss: CAMSS device
  * @ep: Device endpoint to be parsed
  * @csd: Parsed data from port endpoint node
  *
  * Return 0 on success or a negative error code on failure
  */
-static int camss_parse_endpoint_node(struct device *dev,
+static int camss_parse_endpoint_node(struct camss *camss,
 				     struct fwnode_handle *ep,
 				     struct camss_async_subdev *csd,
 				     u8 lane_base)
 {
+	struct device *dev = camss->dev;
 	struct csiphy_lanes_cfg *lncfg = &csd->interface.csi2.lane_cfg;
 	struct v4l2_mbus_config_mipi_csi2 *mipi_csi2;
 	struct v4l2_fwnode_endpoint vep = { { 0 } };
@@ -4694,18 +4695,18 @@ static int camss_parse_endpoint_node(struct device *dev,
 	if (ret)
 		return ret;
 
-	/*
-	 * Most SoCs support both D-PHY and C-PHY standards, but currently only
-	 * D-PHY is supported in the driver.
-	 */
-	if (vep.bus_type != V4L2_MBUS_CSI2_DPHY) {
+	csd->interface.csiphy_id = vep.base.port;
+	mipi_csi2 = &vep.bus.mipi_csi2;
+	lncfg->cphy = vep.bus_type == V4L2_MBUS_CSI2_CPHY;
+	if (lncfg->cphy) {
+		if (!camss->legacy_phy || camss->res->version != CAMSS_8250 ||
+		    mipi_csi2->num_data_lanes != 3)
+			return -EINVAL;
+	} else if (vep.bus_type != V4L2_MBUS_CSI2_DPHY) {
 		dev_err(dev, "Unsupported bus type %d\n", vep.bus_type);
 		return -EINVAL;
 	}
 
-	csd->interface.csiphy_id = vep.base.port;
-
-	mipi_csi2 = &vep.bus.mipi_csi2;
 	lncfg->clk.pos = mipi_csi2->clock_lane;
 	lncfg->clk.pol = mipi_csi2->lane_polarities[0];
 	lncfg->num_data = mipi_csi2->num_data_lanes;
@@ -4716,6 +4717,9 @@ static int camss_parse_endpoint_node(struct device *dev,
 
 	for (i = 0; i < lncfg->num_data; i++) {
 		u8 lane = mipi_csi2->data_lanes[i];
+
+		if (lncfg->cphy && lane != i)
+			return -EINVAL;
 
 		if (lane < lane_base || lane - lane_base >= MSM_CSIPHY_MAX_DATA_LANE) {
 			dev_err(dev, "invalid data-lane %u\n", lane);
@@ -4781,7 +4785,7 @@ static int camss_parse_ports(struct camss *camss)
 		if (IS_ERR(csd))
 			return PTR_ERR(csd);
 
-		ret = camss_parse_endpoint_node(dev, ep, csd, lane_base);
+		ret = camss_parse_endpoint_node(camss, ep, csd, lane_base);
 		if (ret < 0)
 			return ret;
 	}
