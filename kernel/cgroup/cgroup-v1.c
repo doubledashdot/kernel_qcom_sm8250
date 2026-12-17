@@ -8,6 +8,7 @@
 #include <linux/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/security.h>
 #include <linux/magic.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -495,6 +496,46 @@ static int cgroup_pidlist_show(struct seq_file *s, void *v)
 	return 0;
 }
 
+static bool android_profile_allowed(struct file *file, struct cgroup *cgrp,
+				    struct task_struct *task, const struct cred *tcred)
+{
+#ifdef CONFIG_ANDROID_CGROUP_PROFILES
+	enum {
+		AID_SYSTEM = 1000,
+		AID_LMKD = 1069,
+		AID_APP_START = 10000,
+		AID_SDK_SANDBOX_PROCESS_END = 29999,
+		AID_ISOLATED_START = 90000,
+		AID_USER_OFFSET = 100000,
+	};
+	unsigned int mask = cgrp->root->subsys_mask;
+	uid_t uid = __kuid_val(file->f_cred->euid);
+	uid_t target = __kuid_val(tcred->uid);
+	uid_t appid = target % AID_USER_OFFSET;
+
+	if (mask != BIT(cpu_cgrp_id) && mask != BIT(cpuset_cgrp_id) &&
+	    mask != BIT(io_cgrp_id))
+		return false;
+
+	if ((uid != AID_SYSTEM && uid != AID_LMKD) ||
+	    !uid_eq(current_euid(), file->f_cred->euid))
+		return false;
+
+	if (tcred->user_ns != &init_user_ns || !uid_eq(tcred->uid, tcred->euid) ||
+	    !uid_eq(tcred->uid, tcred->suid))
+		return false;
+
+	if (!(appid >= AID_APP_START && appid <= AID_SDK_SANDBOX_PROCESS_END) &&
+	    appid < AID_ISOLATED_START && !(uid == AID_LMKD && target == AID_SYSTEM))
+		return false;
+
+	return file_ns_capable(file, &init_user_ns, CAP_SYS_NICE) &&
+	       capable(CAP_SYS_NICE) && !security_task_setscheduler(task);
+#else
+	return false;
+#endif
+}
+
 static ssize_t __cgroup1_procs_write(struct kernfs_open_file *of,
 				     char *buf, size_t nbytes, loff_t off,
 				     bool threadgroup)
@@ -523,7 +564,8 @@ static ssize_t __cgroup1_procs_write(struct kernfs_open_file *of,
 	tcred = get_task_cred(task);
 	if (!uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
 	    !uid_eq(cred->euid, tcred->uid) &&
-	    !uid_eq(cred->euid, tcred->suid))
+	    !uid_eq(cred->euid, tcred->suid) &&
+	    !(threadgroup && android_profile_allowed(of->file, cgrp, task, tcred)))
 		ret = -EACCES;
 	put_cred(tcred);
 	if (ret)
