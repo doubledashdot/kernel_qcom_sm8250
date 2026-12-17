@@ -1789,13 +1789,11 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
 		return 0;
 
-	if (work_busy(&mhi_pdev->recovery_work.work)) {
-		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
-		return -EBUSY;
-	}
-
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
+
+	if (work_busy(&mhi_pdev->recovery_work.work))
+		goto abort_suspend;
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 			mhi_cntrl->ee != MHI_EE_AMSS)
@@ -1805,8 +1803,7 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 	err = mhi_pm_suspend(mhi_cntrl);
 	if (err) {
 		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
-		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
-		return -EBUSY;
+		goto abort_suspend;
 	}
 
 pci_suspend:
@@ -1816,6 +1813,14 @@ pci_suspend:
 	}
 
 	return 0;
+
+abort_suspend:
+	clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+	if (!pdev->is_virtfn && test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
+	    !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
+		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+
+	return -EBUSY;
 }
 
 static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
@@ -1871,8 +1876,14 @@ err_recovery:
 
 static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 {
+	int ret;
+
 	pm_runtime_disable(dev);
-	return mhi_pci_runtime_suspend(dev);
+	ret = mhi_pci_runtime_suspend(dev);
+	if (ret)
+		pm_runtime_enable(dev);
+
+	return ret;
 }
 
 static int __maybe_unused mhi_pci_resume(struct device *dev)
