@@ -1365,39 +1365,43 @@ int qcom_scm_dcvs_reset(void)
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_reset);
 
-int qcom_scm_dcvs_init_v2(phys_addr_t addr, size_t size, int *version)
+static int qcom_scm_dcvs_init_buf(u32 cmd, const u32 *data, size_t size,
+				  struct qcom_scm_res *res)
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_DCVS,
-		.cmd = QCOM_SCM_DCVS_INIT_V2,
+		.cmd = cmd,
 		.owner = ARM_SMCCC_OWNER_SIP,
-		.args[0] = addr,
 		.args[1] = size,
 		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_RW, QCOM_SCM_VAL),
 	};
+	void *buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool, size, GFP_KERNEL);
+
+	if (!buf)
+		return -ENOMEM;
+
+	memcpy(buf, data, size);
+	desc.args[0] = qcom_tzmem_to_phys(buf);
+
+	return qcom_scm_call(__scm->dev, &desc, res);
+}
+
+int qcom_scm_dcvs_init_v2(const u32 *levels, size_t size, u32 *version)
+{
 	struct qcom_scm_res res;
 	int ret;
 
-	ret = qcom_scm_call(__scm->dev, &desc, &res);
-	if (ret >= 0)
+	ret = qcom_scm_dcvs_init_buf(QCOM_SCM_DCVS_INIT_V2, levels, size, &res);
+	if (!ret)
 		*version = res.result[0];
 
 	return ret;
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_init_v2);
 
-int qcom_scm_dcvs_init_ca_v2(phys_addr_t addr, size_t size)
+int qcom_scm_dcvs_init_ca_v2(const u32 *data, size_t size)
 {
-	struct qcom_scm_desc desc = {
-		.svc = QCOM_SCM_SVC_DCVS,
-		.cmd = QCOM_SCM_DCVS_INIT_CA_V2,
-		.owner = ARM_SMCCC_OWNER_SIP,
-		.args[0] = addr,
-		.args[1] = size,
-		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_RW, QCOM_SCM_VAL),
-	};
-
-	return qcom_scm_call(__scm->dev, &desc, NULL);
+	return qcom_scm_dcvs_init_buf(QCOM_SCM_DCVS_INIT_CA_V2, data, size, NULL);
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_init_ca_v2);
 
