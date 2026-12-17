@@ -638,20 +638,13 @@
 	};
 };
 
-/*
- * Autofocus actuators. Both live on cci1 master 1: the rear wide's at 0x0c and
- * the rear telephoto's at 0x0f (stock slave-addr 0x18 and 0x1e, shifted down).
- *
- * Both are AK7375 register-compatible, established by write/readback on the
- * live bus rather than by guessing: register 0x02 reads back 0x40, which is
- * AK7375's STANDBY bit, goes to 0x00 when ACTIVE is written, and a position
- * written to 0x00/0x01 as pos<<4 reads back exactly. Neither the DW9714 nor the
- * DW9807 protocol gets any response.
- */
 &cci1_i2c1 {
 	cam_af_wide: focus@c {
-		compatible = "asahi-kasei,ak7375";
+		compatible = "asahi-kasei,ak7377";
 		reg = <0x0c>;
+
+		nvmem-cells = <&imx555_af_cal>;
+		nvmem-cell-names = "samsung,af-calibration";
 
 		vdd-supply = <&vreg_l10a_2p8>;
 		vio-supply = <&vreg_l7c_1p8>;
@@ -663,6 +656,23 @@
 
 		vdd-supply = <&vreg_l10a_2p8>;	/* stock cam_vaf */
 		vio-supply = <&vreg_l7c_1p8>;	/* stock cam_vio */
+	};
+
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		vcc-supply = <&vreg_l7c_1p8>;
+		read-only;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			imx555_af_cal: calibration@2110 {
+				reg = <0x2110 0x30>;
+			};
+		};
 	};
 };
 
