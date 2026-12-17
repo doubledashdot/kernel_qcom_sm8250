@@ -70,7 +70,7 @@ static void voice_release(void *data)
 	mutex_lock(&voice_lock);
 	voice_unmap();
 	sg_free_table(&table);
-	dma_free_coherent(owner, VOICE_SIZE, mailbox, dsp_addr);
+	dma_free_attrs(owner, VOICE_SIZE, mailbox, dsp_addr, DMA_ATTR_FORCE_CONTIGUOUS);
 	owner = NULL;
 	mutex_unlock(&voice_lock);
 }
@@ -79,11 +79,13 @@ static int voice_alloc(struct device *dev)
 {
 	int ret;
 
-	mailbox = dma_alloc_coherent(dev, VOICE_SIZE, &dsp_addr, GFP_KERNEL);
+	mailbox = dma_alloc_attrs(dev, VOICE_SIZE, &dsp_addr, GFP_KERNEL,
+				  DMA_ATTR_FORCE_CONTIGUOUS);
 	if (!mailbox)
 		return -ENOMEM;
 
-	ret = dma_get_sgtable(dev, &table, mailbox, dsp_addr, VOICE_SIZE);
+	ret = dma_get_sgtable_attrs(dev, &table, mailbox, dsp_addr, VOICE_SIZE,
+				    DMA_ATTR_FORCE_CONTIGUOUS);
 	if (ret)
 		goto free_dma;
 	ret = devm_add_action(dev, voice_release, dev);
@@ -94,7 +96,7 @@ static int voice_alloc(struct device *dev)
 
 	sg_free_table(&table);
 free_dma:
-	dma_free_coherent(dev, VOICE_SIZE, mailbox, dsp_addr);
+	dma_free_attrs(dev, VOICE_SIZE, mailbox, dsp_addr, DMA_ATTR_FORCE_CONTIGUOUS);
 	return ret;
 }
 
