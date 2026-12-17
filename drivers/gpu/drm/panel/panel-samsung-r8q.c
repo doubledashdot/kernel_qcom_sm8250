@@ -23,6 +23,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 
@@ -72,7 +73,8 @@ struct s6e3fc3 {
 	struct backlight_device *bl;
 	struct drm_connector *connector;
 	unsigned int refresh_rate;
-	bool prepared;
+	struct mutex bl_lock;
+	bool enabled;
 };
 
 static inline struct s6e3fc3 *to_panel_r8q(struct drm_panel *panel)
@@ -495,7 +497,6 @@ static int panel_r8q_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
-	ctx->prepared = true;
 	return 0;
 }
 
@@ -504,6 +505,7 @@ static int panel_r8q_enable(struct drm_panel *panel)
 	struct s6e3fc3 *ctx = to_panel_r8q(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	guard(mutex)(&ctx->bl_lock);
 	if (ctx->variant == R8Q_PANEL_S6E3FC3) {
 		/* samsung,display_on_tx_cmds_revA */
 		s6e3fc3_key_lvl1_on(&dsi_ctx);
@@ -513,6 +515,7 @@ static int panel_r8q_enable(struct drm_panel *panel)
 		mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	}
 
+	ctx->enabled = !dsi_ctx.accum_err;
 	return dsi_ctx.accum_err;
 }
 
@@ -520,6 +523,9 @@ static int panel_r8q_disable(struct drm_panel *panel)
 {
 	struct s6e3fc3 *ctx = to_panel_r8q(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	guard(mutex)(&ctx->bl_lock);
+	ctx->enabled = false;
 
 	/* qcom,mdss-dsi-off-command */
 	if (ctx->variant == R8Q_PANEL_S6E3FC3)
@@ -538,7 +544,8 @@ static int panel_r8q_unprepare(struct drm_panel *panel)
 {
 	struct s6e3fc3 *ctx = to_panel_r8q(panel);
 
-	ctx->prepared = false;
+	guard(mutex)(&ctx->bl_lock);
+	ctx->enabled = false;
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_disable(ctx->vdd3);
 
@@ -663,13 +670,25 @@ static const struct drm_panel_funcs s6e3fc3_panel_funcs = {
 static int panel_r8q_bl_update_status(struct backlight_device *bl)
 {
 	struct s6e3fc3 *ctx = bl_get_data(bl);
+	u16 brightness;
+	int ret;
 
-	/* applied by s6e3fc3_on() at the next power-up */
-	if (!ctx->prepared)
+	guard(mutex)(&ctx->bl_lock);
+	if (!ctx->enabled)
 		return 0;
 
-	return mipi_dsi_dcs_set_display_brightness_large(ctx->dsi,
-							 backlight_get_brightness(bl));
+	brightness = backlight_get_brightness(bl);
+	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
+	if (brightness && (ret == -ETIMEDOUT || ret == -EIO || ret == -EAGAIN)) {
+		usleep_range(17000, 18000);
+		brightness = backlight_get_brightness(bl);
+		ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
+	}
+	if (ret)
+		dev_err_ratelimited(&ctx->dsi->dev, "failed to set brightness %u: %d\n",
+				    brightness, ret);
+
+	return ret;
 }
 
 static const struct backlight_ops s6e3fc3_bl_ops = {
@@ -717,6 +736,7 @@ static int panel_r8q_probe(struct mipi_dsi_device *dsi)
 	/* qcom,mdss-dsi-lp11-init */
 	ctx->panel.prepare_prev_first = true;
 
+	mutex_init(&ctx->bl_lock);
 	ctx->bl = devm_backlight_device_register(dev, dev_name(dev), dev, ctx,
 						 &s6e3fc3_bl_ops, &props);
 	if (IS_ERR(ctx->bl))
