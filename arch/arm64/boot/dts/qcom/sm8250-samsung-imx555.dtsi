@@ -4,49 +4,10 @@
  *
  * Based on the Omamobile CAMERA-PLAN description of the base DTS node
  * (github.com/derekross/omamobile device/r8q/CAMERA-PLAN.md section
- * 8.3.2) and their camera-main.dtso overlay.  If your tree already has
- * the imx555 node (disabled) plus the camss port@0 endpoint, you only
- * need to flip status to "okay" and set link-frequencies as below;
- * do not add a second node.
+ * 8.3.2) and their camera-main.dtso overlay.
  *
- * Power rails, re-confirmed 2026-12-13 against the downstream r8q DTS
- * (camera_sensor_r8q_common.dtsi + kona-regulators.dtsi, Samsung
- * SM8250 source as mirrored in Jimbo77/Jimbok_common_sm8250-R and
- * YatogamiRaito/s20fe-kernel) and the Omamobile linux-omamobile r8q
- * DTS.  The stock label prefix "pm8150a_" does NOT mean PMIC "a":
- * pm8150a_l2/l7 are resources ldoc2/ldoc7 (PMIC id "c", i.e. PM8150L
- * upstream), while pm8150_l2 is ldoa2 at 3.072 V (USB vdda33).  So:
- *
- *   dvdd  (cam_vdig) = PM8150L LDO2, 1.1 V  -> vreg_l2c_1p1
- *   dovdd (cam_vio)  = PM8150L LDO7, 1.8 V  -> vreg_l7c_1p8
- *                      (shared CAM_VIO; already live-tested by
- *                      Omamobile as the HI-847 tele vddio)
- *   avdd  (cam_vana) = discrete LDO on the board, enabled by
- *                      TLMM GPIO32 ("RCAM1_LDO_EN" downstream);
- *                      there is no cam_vana-supply in the stock
- *                      sensor node.  Modelled below as a
- *                      GPIO-controlled fixed regulator at 2.8 V
- *                      (voltage from the sensormodule powerSetting
- *                      / sensor spec, not from the stock DTS, which
- *                      names neither the part nor its output).
- *
- * vreg_l10a_2p8 (PM8150 LDO10) is NOT the sensor AVDD: downstream it
- * is cam_vaf for the rear-wide/tele actuators and OIS.  The earlier
- * version of this fragment (avdd=&vreg_l10a_2p8, dvdd=&vreg_l2a_1p1)
- * followed the Omamobile CAMERA-PLAN table, which misread the stock
- * pm8150a_* labels; do not reintroduce it.
- *
- * The regulator definitions below make this fragment compile against
- * plain upstream sm8250-samsung-r8q.dts, whose common file has only
- * regulators-0 (PM8150, "a") and no camera regulators.  If your tree
- * already defines regulators-1 / vreg_l7c_1p8 (e.g. a tree where the
- * tele/ultrawide cameras already work), merge vreg_l2c_1p1 into the
- * existing regulators-1 node instead of duplicating it.  Including
- * "pm8150l.dtsi" is not needed for the RPMh regulators alone.
- *
- * Labels assumed from the sm8250 mainline DTS: &camcc, &tlmm, &cci0,
- * &cci0_i2c0, &camss, &apps_rsc, &vreg_s4a_1p8, &vreg_l5a_0p88,
- * &vreg_l9a_1p2.  Pinctrl states are defined in this fragment below.
+ * Samsung's pm8150a_l2 and pm8150a_l7 correspond to PM8150L LDO2
+ * and LDO7 on PMIC C. GPIO32 enables the discrete analog supply.
  */
 
 #include <dt-bindings/clock/qcom,camcc-sm8250.h>
@@ -56,13 +17,6 @@
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 
 / {
-	/*
-	 * Discrete AVDD LDO for the rear wide camera, switched by
-	 * GPIO32 (stock "RCAM1_LDO_EN").  The sensor node therefore
-	 * has no enable-gpios: regulator_bulk_enable() in the driver
-	 * toggles this.  Do not add both, the GPIO request would
-	 * conflict (-EBUSY).
-	 */
 	cam1_avdd: cam1-avdd-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "cam1_avdd_2p8";
@@ -75,29 +29,14 @@
 
 &apps_rsc {
 	regulators-1 {
-		compatible = "qcom,pm8150l-rpmh-regulators";
-		qcom,pmic-id = "c";
-
-		vdd-l1-l8-supply = <&vreg_s4a_1p8>;
-
-		vreg_l2c_1p1: ldo2 {
-			regulator-name = "vreg_l2c_1p1";
-			regulator-min-microvolt = <1100000>;
-			regulator-max-microvolt = <1100000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		vreg_l7c_1p8: ldo7 {
-			regulator-name = "vreg_l7c_1p8";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1800000>;
+		/* Round the 1.1 V request up to the next 8 mV NLDO step. */
+		vreg_l2c_1p104: ldo2 {
+			regulator-name = "vreg_l2c_1p104";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1104000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
-};
-
-&cci0 {
-	status = "okay";
 };
 
 &tlmm {
@@ -109,7 +48,7 @@
 	};
 
 	cam_wide_active: cam-wide-active-state {
-		pins = "gpio73", "gpio32";
+		pins = "gpio73";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
@@ -117,7 +56,6 @@
 };
 
 &cci0_i2c0 {
-
 	imx555: camera@1a {
 		compatible = "sony,imx555";
 		reg = <0x1a>;
@@ -125,8 +63,10 @@
 		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
 		assigned-clock-rates = <19200000>;
 
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+
 		avdd-supply = <&cam1_avdd>;
-		dvdd-supply = <&vreg_l2c_1p1>;
+		dvdd-supply = <&vreg_l2c_1p104>;
 		dovdd-supply = <&vreg_l7c_1p8>;
 
 		reset-gpios = <&tlmm 73 GPIO_ACTIVE_LOW>;
@@ -140,12 +80,6 @@
 		port {
 			imx555_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				/*
-				 * 2.394 Gbps/lane from the stock
-				 * sensormodule; if CAMSS cannot lock,
-				 * try 800000000 (Omamobile's
-				 * conservative value) and report back.
-				 */
 				link-frequencies = /bits/ 64 <1197000000>;
 				remote-endpoint = <&csiphy0_ep>;
 			};
@@ -154,13 +88,8 @@
 };
 
 &camss {
-	vdda-phy-supply = <&vreg_l5a_0p88>;
-	vdda-pll-supply = <&vreg_l9a_1p2>;
-	status = "okay";
-
 	ports {
 		port@0 {
-
 			csiphy0_ep: endpoint {
 				clock-lanes = <7>;
 				data-lanes = <0 1 2 3>;
