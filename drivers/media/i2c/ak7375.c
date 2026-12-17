@@ -2,10 +2,13 @@
 // Copyright (C) 2018 Intel Corporation
 
 #include <linux/acpi.h>
+#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -63,6 +66,20 @@ static const struct ak73xx_chipdef ak7375_cdef = {
 	.ctrl_steps	= 64,
 	.ctrl_delay_us	= 1000,
 	.power_delay_us	= 10000,
+};
+
+static const struct ak73xx_chipdef ak7377_cdef = {
+	.reg_position	= 0x0,
+	.reg_cont	= 0x2,
+	.shift_pos	= 7,
+	.mode_active	= 0x0,
+	.mode_standby	= 0x40,
+	.has_standby	= true,
+	.focus_pos_max	= 511,
+	.focus_steps	= 1,
+	.ctrl_steps	= 8,
+	.ctrl_delay_us	= 1000,
+	.power_delay_us	= 12000,
 };
 
 static const char * const ak7375_supply_names[] = {
@@ -156,16 +173,79 @@ static void ak7375_subdev_cleanup(struct ak7375_device *ak7375_dev)
 	media_entity_cleanup(&ak7375_dev->sd.entity);
 }
 
+struct ak7377_samsung_calibration {
+	__le32 reserved;
+	__le32 infinity;
+	__le32 unused[2];
+	__le32 macro_10cm;
+	__le32 padding[6];
+	__le32 crc;
+};
+
+static int ak7377_read_calibration(struct device *dev, u32 *far, u32 *near)
+{
+	struct ak7377_samsung_calibration *cal;
+	struct nvmem_cell *cell;
+	u32 pan, macro, crc;
+	size_t len;
+	int ret = 0;
+
+	cell = nvmem_cell_get(dev, "samsung,af-calibration");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+
+	cal = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(cal))
+		return PTR_ERR(cal);
+
+	if (len != sizeof(*cal)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	crc = crc32_le(~0U, cal, offsetof(struct ak7377_samsung_calibration, crc)) ^ ~0U;
+	if (crc != le32_to_cpu(cal->crc)) {
+		ret = -EBADMSG;
+		goto out;
+	}
+
+	pan = le32_to_cpu(cal->infinity);
+	macro = le32_to_cpu(cal->macro_10cm);
+	if (pan >= macro || macro > ak7377_cdef.focus_pos_max) {
+		ret = -ERANGE;
+		goto out;
+	}
+
+	*far = pan;
+	*near = macro;
+out:
+	kfree(cal);
+	return ret;
+}
+
 static int ak7375_init_controls(struct ak7375_device *dev_vcm)
 {
 	struct v4l2_ctrl_handler *hdl = &dev_vcm->ctrls_vcm;
 	const struct v4l2_ctrl_ops *ops = &ak7375_vcm_ctrl_ops;
 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
+	struct device *dev = dev_vcm->sd.dev;
+	u32 far = 0, near = cdef->focus_pos_max;
+	int ret;
+
+	if (cdef == &ak7377_cdef && device_property_present(dev, "nvmem-cells")) {
+		ret = ak7377_read_calibration(dev, &far, &near);
+		if (ret == -EPROBE_DEFER)
+			return dev_err_probe(dev, ret, "Waiting for focus calibration\n");
+		if (ret)
+			dev_warn(dev, "Cannot read focus calibration (%d), using full range\n",
+				 ret);
+	}
 
 	v4l2_ctrl_handler_init(hdl, 1);
 
 	dev_vcm->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
-		0, cdef->focus_pos_max, cdef->focus_steps, 0);
+					    far, near, cdef->focus_steps, far);
 
 	if (hdl->error)
 		dev_err(dev_vcm->sd.dev, "%s fail error: 0x%x\n",
@@ -330,6 +410,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 static const struct of_device_id ak7375_of_table[] = {
 	{ .compatible = "asahi-kasei,ak7345", .data = &ak7345_cdef, },
 	{ .compatible = "asahi-kasei,ak7375", .data = &ak7375_cdef, },
+	{ .compatible = "asahi-kasei,ak7377", .data = &ak7377_cdef, },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, ak7375_of_table);
