@@ -1148,6 +1148,88 @@ static bool csiphy_is_gen2(u32 version)
 	return ret;
 }
 
+/*
+ * SM8250 CSIPHY v1.2.1 three-phase settings from the Qualcomm camera
+ * driver (Copyright (c) 2018-2020, The Linux Foundation).
+ * Each trio has a digital bank at 0x100 + 0x200*n and an analog bank
+ * at 0x980 + 0x100*n. The common clock lane is unused.
+ */
+static void csiphy_sm8250_cphy_enable(struct csiphy_device *csiphy, s64 link_freq)
+{
+	void __iomem *base = csiphy->base;
+	u64 bps = div_u64(link_freq * 32, 7);
+	unsigned int i;
+
+	writel_relaxed(BIT(1) | BIT(3) | BIT(5), base + 0x814);
+	writel_relaxed(0x01, base + 0x818);
+	writel_relaxed(0x52, base + 0x81c);
+	writel_relaxed(0x03, base + 0x800);
+	usleep_range(1000, 1100);
+	writel_relaxed(0x0e, base + 0x800);
+
+	for (i = 0; i < 3; i++) {
+		void __iomem *ana = base + 0x980 + 0x100 * i;
+		void __iomem *dig = base + 0x100 + 0x200 * i;
+
+		writel_relaxed(0, ana + 0x10);
+		writel_relaxed(0, ana + 0x14);
+		writel_relaxed(0, ana + 0x18);
+		writel_relaxed(0x08, ana + 0x10);
+		writel_relaxed(0x08, ana + 0x14);
+		writel_relaxed(0x1a, ana + 0x18);
+		writel_relaxed(0xaf, ana + 0x0c);
+		usleep_range(1000, 1100);
+
+		writel_relaxed(0x46, dig + 0x5c);
+		writel_relaxed(0xa0, dig + 0x68);
+		writel_relaxed(0x06, dig + 0x04);
+		/* Default trio settle count at 300 MHz. */
+		writel_relaxed(0x12, dig + 0x0c);
+		writel_relaxed(0, dig + 0x08);
+		writel_relaxed(0x20, dig + 0x14);
+		writel_relaxed(0, dig + 0x50);
+		writel_relaxed(0, dig + 0x88);
+		writel_relaxed(0x7f, dig + 0x8c);
+		writel_relaxed(0x7f, dig + 0x90);
+		writel_relaxed(0x3e, dig + 0x18);
+		writel_relaxed(0x41, dig + 0x1c);
+		writel_relaxed(0x41, dig + 0x20);
+		writel_relaxed(0x7f, dig + 0x24);
+		writel_relaxed(0, dig + 0x28);
+		writel_relaxed(0, dig + 0x2c);
+		writel_relaxed(0x02, dig + 0x60);
+		writel_relaxed(0x41, dig + 0xcc);
+		writel_relaxed(0x50, dig + 0xdc);
+		writel_relaxed(0x20, ana + 0x04);
+		writel_relaxed(0x05, ana + 0x08);
+		writel_relaxed(0x60, ana);
+		writel_relaxed(0x35, ana + 0x2c);
+		writel_relaxed(0x01, ana + 0x30);
+		writel_relaxed(0x0e, base + 0x800);
+		writel_relaxed(0x01, base + 0x884);
+	}
+
+	/* Select the receiver equalizer by the bit rate per trio. */
+	for (i = 0; i < 3; i++) {
+		void __iomem *ana = base + 0x980 + 0x100 * i;
+		void __iomem *dig = base + 0x100 + 0x200 * i;
+
+		if (bps <= 5700000000ULL) {
+			writel_relaxed(0x32, dig + 0x44);
+			writel_relaxed(0x0b, dig + 0x64);
+			writel_relaxed(0x25, dig + 0x6c);
+		} else {
+			bool high = bps > 7980000000ULL;
+
+			writel_relaxed(0xb2, dig + 0x44);
+			writel_relaxed(0x33, dig + 0x64);
+			writel_relaxed(high ? 0x25 : 0x1d, dig + 0x6c);
+			writel_relaxed(high ? 0x02 : 0x03, ana + 0x34);
+		}
+	}
+	usleep_range(1000, 1100);
+}
+
 static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 				struct csiphy_config *cfg,
 				s64 link_freq, u8 lane_mask)
@@ -1157,6 +1239,11 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 	u8 settle_cnt;
 	u8 val;
 	int i;
+
+	if (c->cphy) {
+		csiphy_sm8250_cphy_enable(csiphy, link_freq);
+		goto mask_irqs;
+	}
 
 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
 
@@ -1184,6 +1271,7 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 	else
 		csiphy_gen1_config_lanes(csiphy, cfg, settle_cnt);
 
+mask_irqs:
 	/* IRQ_MASK registers - disable all interrupts */
 	for (i = 11; i < 22; i++) {
 		writel_relaxed(0, csiphy->base +
