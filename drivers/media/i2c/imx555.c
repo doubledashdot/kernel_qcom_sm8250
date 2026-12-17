@@ -6,11 +6,8 @@
  * (com.samsung.sensormodule.0_0_sony_imx555.bin) with the parser in
  * extract_sensormodule.py; see imx555-regs.h and README-imx555.md.
  *
- * Bring-up status: NOT yet validated on hardware.  The sensor ships in
- * several module revisions ("sensorVersion" 21/32/33/48 in the blob, each
- * with its own init table); 32 and 33 share tables.  Pick the table with
- * the imx555_sensor_version module parameter (default 33) until the
- * version can be read from the module EEPROM.
+ * The revision register selects the initialization table. Revisions
+ * 32 and 33 share the same register sequence.
  */
 
 #include <linux/clk.h>
@@ -34,6 +31,7 @@
 
 #include "imx555-regs.h"
 
+#define IMX555_REG_REVISION	CCI_REG8(0x0018)
 #define IMX555_REG_MODE		CCI_REG8(0x0100)
 #define IMX555_REG_EXPOSURE	CCI_REG16(0x0202)
 #define IMX555_REG_ANALOG_GAIN	CCI_REG16(0x0204)
@@ -46,10 +44,10 @@
 /* RAW10 at 2394 Mpixel/s over three C-PHY trios, 16 bits per 7 symbols. */
 #define IMX555_LINK_FREQ	1745625000LL
 
-static int imx555_sensor_version = 33;
+static int imx555_sensor_version;
 module_param_named(sensor_version, imx555_sensor_version, int, 0644);
 MODULE_PARM_DESC(sensor_version,
-		 "Module revision for init table: 21, 33 (default, =32) or 48");
+		 "Override sensor revision (0 = auto, 21, 32, 33 or 48)");
 
 static const char *const imx555_supply_names[] = {
 	"avdd",	/* 2.8 V analog (board fixed LDO via GPIO32 on r8q) */
@@ -110,6 +108,7 @@ static const struct imx555_mode imx555_modes[] = {
 };
 
 struct imx555 {
+	u8 revision;
 	struct v4l2_mbus_config_mipi_csi2 csi2;
 	struct device *dev;
 	struct clk *clk;
@@ -255,9 +254,9 @@ static int imx555_ctrls_init(struct imx555 *sensor)
 	return 0;
 }
 
-static const struct cci_reg_sequence *imx555_init_table(u32 *num_regs)
+static const struct cci_reg_sequence *imx555_init_table(int revision, u32 *num_regs)
 {
-	switch (imx555_sensor_version) {
+	switch (revision) {
 	case 21:
 		*num_regs = ARRAY_SIZE(imx555_init_ver21);
 		return imx555_init_ver21;
@@ -266,21 +265,28 @@ static const struct cci_reg_sequence *imx555_init_table(u32 *num_regs)
 		return imx555_init_ver48;
 	case 32:
 	case 33:
-	default:
 		*num_regs = ARRAY_SIZE(imx555_init_ver33);
 		return imx555_init_ver33;
+	default:
+		return NULL;
 	}
 }
 
 static int imx555_setup(struct imx555 *sensor)
 {
 	const struct cci_reg_sequence *init;
+	int revision = READ_ONCE(imx555_sensor_version) ?: sensor->revision;
 	u32 num_init;
 	int ret = 0;
 
-	init = imx555_init_table(&num_init);
+	init = imx555_init_table(revision, &num_init);
+	if (!init) {
+		dev_err_ratelimited(sensor->dev, "unsupported revision %d\n", revision);
+		return -EINVAL;
+	}
+
 	dev_info(sensor->dev, "init table for sensorVersion %d (%u regs)\n",
-		 imx555_sensor_version, num_init);
+		 revision, num_init);
 
 	cci_multi_reg_write(sensor->regmap, init, num_init, &ret);
 	cci_multi_reg_write(sensor->regmap, imx555_master,
@@ -622,6 +628,13 @@ static int imx555_probe(struct i2c_client *client)
 				    "unexpected chip ID 0x%04llx\n", val);
 		goto err_power;
 	}
+
+	ret = cci_read(sensor->regmap, IMX555_REG_REVISION, &val, NULL);
+	if (ret) {
+		dev_err_probe(sensor->dev, ret, "failed to read sensor revision\n");
+		goto err_power;
+	}
+	sensor->revision = val;
 
 	v4l2_i2c_subdev_init(&sensor->subdev, client, &imx555_subdev_ops);
 	sensor->subdev.internal_ops = &imx555_internal_ops;
