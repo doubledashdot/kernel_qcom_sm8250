@@ -647,11 +647,16 @@
  * AK7375's STANDBY bit, goes to 0x00 when ACTIVE is written, and a position
  * written to 0x00/0x01 as pos<<4 reads back exactly. Neither the DW9714 nor the
  * DW9807 protocol gets any response.
- *
- * Only the telephoto's is wired up, since that is the only lens with a working
- * sensor driver so far.
  */
 &cci1_i2c1 {
+	cam_af_wide: focus@c {
+		compatible = "asahi-kasei,ak7375";
+		reg = <0x0c>;
+
+		vdd-supply = <&vreg_l10a_2p8>;
+		vio-supply = <&vreg_l7c_1p8>;
+	};
+
 	cam_af_tele: focus@f {
 		compatible = "asahi-kasei,ak7375";
 		reg = <0x0f>;
