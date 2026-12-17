@@ -110,6 +110,7 @@ static const struct imx555_mode imx555_modes[] = {
 };
 
 struct imx555 {
+	struct v4l2_mbus_config_mipi_csi2 csi2;
 	struct device *dev;
 	struct clk *clk;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx555_supply_names)];
@@ -457,7 +458,18 @@ static const struct v4l2_subdev_video_ops imx555_video_ops = {
 	.s_stream = imx555_s_stream,
 };
 
+static int imx555_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
+				  struct v4l2_mbus_config *config)
+{
+	config->type = V4L2_MBUS_CSI2_CPHY;
+	config->bus.mipi_csi2 = to_imx555(sd)->csi2;
+	config->link_freq = IMX555_LINK_FREQ;
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops imx555_pad_ops = {
+	.get_mbus_config = imx555_get_mbus_config,
 	.enum_mbus_code = imx555_enum_mbus_code,
 	.enum_frame_size = imx555_enum_frame_size,
 	.enum_frame_interval = imx555_enum_frame_interval,
@@ -564,6 +576,7 @@ static int imx555_parse_hw_config(struct imx555 *sensor)
 	    bus_cfg.link_frequencies[0] != IMX555_LINK_FREQ)
 		ret = -EINVAL;
 
+	sensor->csi2 = bus_cfg.bus.mipi_csi2;
 	v4l2_fwnode_endpoint_free(&bus_cfg);
 	if (ret)
 		return dev_err_probe(sensor->dev, ret, "invalid C-PHY configuration\n");
