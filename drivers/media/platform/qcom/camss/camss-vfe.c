@@ -991,6 +991,22 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 	for (i = 0; i < vfe->nclocks; i++) {
 		struct camss_clock *clock = &vfe->clock[i];
 
+		/*
+		 * All SM8250 IFEs share the CAMNOC source. Use a common
+		 * active rate so a second stream cannot lower the AXI
+		 * clock underneath an already running write master.
+		 */
+		if (vfe->camss->res->version == CAMSS_8250 &&
+		    !strcmp(clock->name, "camnoc_axi_src") && clock->nfreqs) {
+			ret = clk_set_rate(clock->clk, clock->freq[0]);
+			if (ret) {
+				dev_err(dev, "failed to set CAMNOC AXI rate: %d\n", ret);
+				return ret;
+			}
+
+			continue;
+		}
+
 		if (vfe_match_clock_names(vfe, clock) && vfe_check_clock_levels(clock)) {
 			u64 min_rate = 0;
 			long rate;
