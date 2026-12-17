@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/i2c.h>
 #include <linux/delay.h>
+#include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/math.h>
 #include <linux/platform_device.h>
@@ -77,6 +78,7 @@
 
 struct max17042_chip {
 	struct device *dev;
+	struct iio_channel *batt_temp;
 	struct regmap *regmap;
 	struct power_supply *battery;
 	enum max170xx_chip_type chip_type;
@@ -133,6 +135,17 @@ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
 	int ret;
 	u32 data;
 	struct regmap *map = chip->regmap;
+
+	if (IS_REACHABLE(CONFIG_IIO) && chip->batt_temp) {
+		int millicelsius;
+
+		ret = iio_read_channel_processed(chip->batt_temp, &millicelsius);
+		if (ret < 0)
+			return ret;
+
+		*temp = DIV_ROUND_CLOSEST(millicelsius, 100);
+		return 0;
+	}
 
 	ret = regmap_read(map, MAX17042_TEMP, &data);
 	if (ret < 0)
@@ -1452,6 +1465,21 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 
 	chip->dev = dev;
 	chip->chip_type = chip_type;
+
+	if (IS_REACHABLE(CONFIG_IIO) &&
+	    device_property_match_string(dev, "io-channel-names", "batt-temp") >= 0) {
+		enum iio_chan_type type;
+
+		chip->batt_temp = devm_iio_channel_get(dev, "batt-temp");
+		if (IS_ERR(chip->batt_temp))
+			return dev_err_probe(dev, PTR_ERR(chip->batt_temp),
+					     "failed to acquire battery thermistor\n");
+
+		ret = iio_get_channel_type(chip->batt_temp, &type);
+		if (ret || type != IIO_TEMP)
+			return dev_err_probe(dev, ret ?: -EINVAL,
+					     "invalid battery thermistor channel\n");
+	}
 
 	if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX77759)
 		regmap_config = &max77759_fg_regmap_cfg;
