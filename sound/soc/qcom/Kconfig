@@ -172,7 +172,7 @@ config SND_SOC_QDSP6_Q6VOICE_DAI
 
 config SND_SOC_QDSP6_Q6VOICE
 	tristate "QDSP6 Q6Voice audio driver"
-	depends on SND_SOC_QDSP6
+	depends on SND_SOC_QDSP6 && MHI_BUS
 	select SND_SOC_QDSP6_Q6VOICE_DAI
 	help
 	  Voice call audio through the QDSP6 voice services (MVM, CVS, CVP):
