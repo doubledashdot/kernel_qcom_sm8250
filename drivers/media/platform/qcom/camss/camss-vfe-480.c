@@ -58,6 +58,10 @@ static inline int bus_irq_mask_0_comp_done(struct vfe_device *vfe, int n)
 #define VFE_BUS_IRQ_STATUS(n)		(BUS_REG_BASE + 0x28 + (n) * 4)
 #define VFE_BUS_IRQ_CLEAR_GLOBAL	(BUS_REG_BASE + 0x30)
 
+#define VFE_BUS_CCIF_VIOLATION		(BUS_REG_BASE + 0x64)
+#define VFE_BUS_OVERFLOW_STATUS		(BUS_REG_BASE + 0x68)
+#define VFE_BUS_IMAGE_SIZE_VIOLATION	(BUS_REG_BASE + 0x70)
+
 #define VFE_BUS_WM_CFG(n)		(BUS_REG_BASE + 0x200 + (n) * 0x100)
 #define		WM_CFG_EN			(0)
 #define		WM_CFG_MODE			(16)
@@ -129,6 +133,20 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 {
+	struct camss *camss = vfe->camss;
+
+	if (camss->res->version == CAMSS_8250 && !vfe_is_lite(vfe) &&
+	    camss->csid[vfe->id].phy.cphy && wm < vfe->res->line_num) {
+		dev_info(camss->dev,
+			 "VFE%u RDI%u frames=%u wm=%#x bus=%#x ccif=%#x overflow=%#x size=%#x\n",
+			 vfe->id, wm, vfe->line[wm].output.sequence,
+			 readl_relaxed(vfe->base + VFE_BUS_WM_CFG(RDI_WM(wm))),
+			 readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(0)),
+			 readl_relaxed(vfe->base + VFE_BUS_CCIF_VIOLATION),
+			 readl_relaxed(vfe->base + VFE_BUS_OVERFLOW_STATUS),
+			 readl_relaxed(vfe->base + VFE_BUS_IMAGE_SIZE_VIOLATION));
+	}
+
 	wm = RDI_WM(wm); /* map to actual WM used (from wm=RDI index) */
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
 }
