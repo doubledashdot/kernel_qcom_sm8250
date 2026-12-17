@@ -391,13 +391,12 @@ void msm_devfreq_active(struct msm_gpu *gpu)
 	mutex_unlock(&df->devfreq->lock);
 
 	/*
-	 * If we've been idle for a significant fraction of a polling
-	 * interval, then we won't meet the threshold of busyness for
-	 * the governor to ramp up the freq.. so give some boost
+	 * Only compensate for simple_ondemand's long sampling interval.
+	 * With a 10 ms TZ poll, a 60 Hz workload could otherwise double
+	 * the minimum frequency on every frame.
 	 */
-	if (idle_time > msm_devfreq_profile.polling_ms) {
+	if (!df->use_adreno_tz && idle_time > msm_devfreq_profile.polling_ms)
 		msm_devfreq_boost(gpu, 2);
-	}
 }
 
 
