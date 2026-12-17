@@ -424,6 +424,16 @@
 	};
 };
 
+&pm8150l_adc {
+	channel@52 {
+		reg = <ADC5_GPIO1_100K_PU>;
+		label = "batt_therm";
+		qcom,pre-scaling = <1 1>;
+		qcom,hw-settle-time = <200>;
+		qcom,ratiometric;
+	};
+};
+
 &pm8150l_gpios {
 	ap2mdm_errfatal2_default: ap2mdm-errfatal2-default-state {
 		pins = "gpio7";
