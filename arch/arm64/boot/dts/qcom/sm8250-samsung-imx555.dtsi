@@ -74,8 +74,9 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_mclk0_default &cam_wide_active>;
 
+		lens-focus = <&cam_af_wide>;
 		orientation = <MEDIA_ORIENTATION_BACK>;
-		rotation = <90>;
+		rotation = <270>;
 
 		port {
 			imx555_ep: endpoint {
