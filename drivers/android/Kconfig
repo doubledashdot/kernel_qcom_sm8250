@@ -1,6 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0
 menu "Android"
 
+config ANDROID_CGROUP_PROFILES
+	bool "Android process profiles on cgroup v1"
+	depends on CPUSETS_V1 && CGROUP_SCHED && BLK_CGROUP
+	help
+	  Let system_server and lmkd apply CPU, cpuset and block I/O
+	  profiles to Android applications through cgroup.procs.
+	  Require scheduling privileges at both open and write time
+	  and check the scheduler security policy for the target.
+
+	  If unsure, say N.
+
 config ANDROID_BINDER_IPC_RUST
 	bool "Android Binder IPC Driver"
 	depends on MMU
