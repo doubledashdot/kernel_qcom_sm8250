@@ -1470,9 +1470,9 @@ EXPORT_SYMBOL(qcom_scm_dcvs_update_ca_v2);
 bool qcom_scm_dcvs_core_available(void)
 {
 	return __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_DCVS,
-					    QCOM_SCM_DCVS_INIT) &&
+					    QCOM_SCM_DCVS_INIT_V2) &&
 	       __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_DCVS,
-					    QCOM_SCM_DCVS_UPDATE) &&
+					    QCOM_SCM_DCVS_UPDATE_V2) &&
 	       __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_DCVS,
 					    QCOM_SCM_DCVS_RESET);
 }

@@ -166,6 +166,8 @@ struct msm_gpu_devfreq {
 
 	/** @suspended: tracks if we're suspended */
 	bool suspended;
+	/** @use_adreno_tz: TrustZone controls frequency scaling */
+	bool use_adreno_tz;
 };
 
 struct msm_gpu {
