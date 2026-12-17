@@ -11,6 +11,7 @@
 #include <linux/completion.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
+#include <linux/math64.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -934,6 +935,39 @@ static bool vfe_check_clock_levels(struct camss_clock *clock)
 	return false;
 }
 
+static u64 vfe_rdi_clock_rate(struct vfe_line *line, u64 pixel_clock)
+{
+	struct v4l2_mbus_config config = {};
+	struct v4l2_subdev *sensor;
+	struct media_pad *pad;
+	u64 bit_rate;
+	u8 bpp;
+
+	bpp = camss_format_get_bpp(line->formats, line->nformats,
+				   line->fmt[MSM_VFE_PAD_SINK].code);
+	bit_rate = pixel_clock * bpp;
+
+	/*
+	 * Sensor array timing includes blanking. The RDI only receives
+	 * payload over the CSI-2 link. Each C-PHY trio carries 16 bits
+	 * per seven symbols at twice the link frequency.
+	 */
+	pad = camss_find_sensor_pad(&line->subdev.entity);
+	if (pad) {
+		sensor = media_entity_to_v4l2_subdev(pad->entity);
+		if (!v4l2_subdev_call(sensor, pad, get_mbus_config, pad->index, &config) &&
+		    config.type == V4L2_MBUS_CSI2_CPHY && config.link_freq &&
+		    config.bus.mipi_csi2.num_data_lanes) {
+			u64 trios = config.bus.mipi_csi2.num_data_lanes;
+			u64 capacity = div_u64(config.link_freq * 32 * trios, 7);
+
+			bit_rate = min(bit_rate, capacity);
+		}
+	}
+
+	return div_u64(bit_rate, 64);
+}
+
 /*
  * vfe_set_clock_rates - Calculate and set clock rates on VFE module
  * @vfe: VFE device
@@ -962,19 +996,12 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 			long rate;
 
 			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
-				u32 tmp;
-				u8 bpp;
+				u64 tmp;
 
-				if (j == VFE_LINE_PIX) {
+				if (j == VFE_LINE_PIX)
 					tmp = pixel_clock[j];
-				} else {
-					struct vfe_line *l = &vfe->line[j];
-
-					bpp = camss_format_get_bpp(l->formats,
-								   l->nformats,
-								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
-				}
+				else
+					tmp = vfe_rdi_clock_rate(&vfe->line[j], pixel_clock[j]);
 
 				if (min_rate < tmp)
 					min_rate = tmp;
@@ -1043,19 +1070,12 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 			unsigned long rate;
 
 			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
-				u32 tmp;
-				u8 bpp;
+				u64 tmp;
 
-				if (j == VFE_LINE_PIX) {
+				if (j == VFE_LINE_PIX)
 					tmp = pixel_clock[j];
-				} else {
-					struct vfe_line *l = &vfe->line[j];
-
-					bpp = camss_format_get_bpp(l->formats,
-								   l->nformats,
-								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
-				}
+				else
+					tmp = vfe_rdi_clock_rate(&vfe->line[j], pixel_clock[j]);
 
 				if (min_rate < tmp)
 					min_rate = tmp;
