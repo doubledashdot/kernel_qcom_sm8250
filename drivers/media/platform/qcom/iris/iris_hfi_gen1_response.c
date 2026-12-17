@@ -428,6 +428,13 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	u32 flags = 0;
 
 	if (inst->domain == DECODER) {
+		if (uncom_pkt->shdr.hdr.size < sizeof(*uncom_pkt)) {
+			dev_err_ratelimited(core->dev, "short decoder FTB response: %u bytes\n",
+					    uncom_pkt->shdr.hdr.size);
+			iris_inst_change_state(inst, IRIS_INST_ERROR);
+			return;
+		}
+
 		timestamp_hi = uncom_pkt->time_stamp_hi;
 		timestamp_lo = uncom_pkt->time_stamp_lo;
 		filled_len = uncom_pkt->filled_len;
@@ -461,10 +468,6 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	if (iris_split_mode_enabled(inst) && inst->domain == DECODER &&
 	    uncom_pkt->stream_id == 0) {
 		buffers = &inst->buffers[BUF_DPB];
-		if (!buffers)
-			goto error;
-
-		found = false;
 		list_for_each_entry(iter, &buffers->list, list) {
 			if (!(iter->attr & BUF_ATTR_QUEUED))
 				continue;
@@ -490,8 +493,18 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 				break;
 		}
 	}
-	if (!found)
-		goto error;
+	if (!found) {
+		dev_err_ratelimited(core->dev,
+				    "unmatched FTB: codec=%#x state=%u stream=%u tag=%u offset=%u len=%u flags=%#x flush=%u err=%#x\n",
+				    inst->codec, inst->state,
+				    inst->domain == DECODER ? uncom_pkt->stream_id : 0,
+				    output_tag, offset, filled_len, hfi_flags,
+				    inst->flush_responses_pending,
+				    inst->domain == DECODER ? uncom_pkt->error_type :
+							      com_pkt->error_type);
+		iris_inst_change_state(inst, IRIS_INST_ERROR);
+		return;
+	}
 
 	buf->data_offset = offset;
 	buf->data_size = filled_len;
@@ -563,12 +576,6 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	buf->flags |= flags;
 
 	iris_vb2_buffer_done(inst, buf);
-
-	return;
-
-error:
-	iris_inst_change_state(inst, IRIS_INST_ERROR);
-	dev_err(core->dev, "error in ftb done\n");
 }
 
 static enum iris_buffer_type iris_hfi_gen1_buf_type(struct iris_inst *inst, u32 type)
