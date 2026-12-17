@@ -43,8 +43,8 @@
 /* From com.samsung.sensor.imx555.so gain conversion (clamp 0x380). */
 #define IMX555_AGAIN_MAX	896
 
-/* 2.394 Gbps/lane from the sensormodule clock field, DDR link freq. */
-#define IMX555_LINK_FREQ	1197000000LL
+/* RAW10 at 2394 Mpixel/s over three C-PHY trios, 16 bits per 7 symbols. */
+#define IMX555_LINK_FREQ	1745625000LL
 
 static int imx555_sensor_version = 33;
 module_param_named(sensor_version, imx555_sensor_version, int, 0644);
@@ -514,7 +514,7 @@ static void imx555_power_off(struct imx555 *sensor)
 static int imx555_parse_hw_config(struct imx555 *sensor)
 {
 	struct v4l2_fwnode_endpoint bus_cfg = {
-		.bus_type = V4L2_MBUS_CSI2_DPHY,
+		.bus_type = V4L2_MBUS_CSI2_CPHY,
 	};
 	struct fwnode_handle *ep;
 	unsigned int i;
@@ -559,15 +559,14 @@ static int imx555_parse_hw_config(struct imx555 *sensor)
 	if (ret)
 		return ret;
 
-	if (bus_cfg.bus.mipi_csi2.num_data_lanes != 4)
-		dev_warn(sensor->dev, "expected 4 CSI2 lanes, DT says %d\n",
-			 bus_cfg.bus.mipi_csi2.num_data_lanes);
-	if (bus_cfg.nr_of_link_frequencies &&
+	if (bus_cfg.bus.mipi_csi2.num_data_lanes != 3 ||
+	    bus_cfg.nr_of_link_frequencies != 1 ||
 	    bus_cfg.link_frequencies[0] != IMX555_LINK_FREQ)
-		dev_warn(sensor->dev,
-			 "DT link-frequencies %llu != expected %lld\n",
-			 bus_cfg.link_frequencies[0], IMX555_LINK_FREQ);
+		ret = -EINVAL;
+
 	v4l2_fwnode_endpoint_free(&bus_cfg);
+	if (ret)
+		return dev_err_probe(sensor->dev, ret, "invalid C-PHY configuration\n");
 
 	if (clk_get_rate(sensor->clk) != 19200000)
 		dev_warn(sensor->dev, "MCLK is %lu Hz, expected 19200000\n",
