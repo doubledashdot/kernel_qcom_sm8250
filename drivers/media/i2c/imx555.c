@@ -354,8 +354,8 @@ static int imx555_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	if (code->index)
 		return -EINVAL;
-	/* CFA field=2 in the blob; Android HAL enum maps 2 to GBRG. Verify on HW. */
-	code->code = MEDIA_BUS_FMT_SGBRG10_1X10;
+	/* The sensor reports GRBG in the CCS pixel order register (0x0006). */
+	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
 	return 0;
 }
 
@@ -364,7 +364,7 @@ static int imx555_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
 	if (fse->index >= ARRAY_SIZE(imx555_modes) ||
-	    fse->code != MEDIA_BUS_FMT_SGBRG10_1X10)
+	    fse->code != MEDIA_BUS_FMT_SGRBG10_1X10)
 		return -EINVAL;
 
 	fse->min_width = imx555_modes[fse->index].width;
@@ -384,7 +384,7 @@ static int imx555_enum_frame_interval(struct v4l2_subdev *sd,
 	 * One interval per frame size: index enumerates intervals for
 	 * the given size, not modes, so only index 0 is valid here.
 	 */
-	if (fie->index || fie->code != MEDIA_BUS_FMT_SGBRG10_1X10)
+	if (fie->index || fie->code != MEDIA_BUS_FMT_SGRBG10_1X10)
 		return -EINVAL;
 
 	for (i = 0; i < ARRAY_SIZE(imx555_modes); i++) {
@@ -437,7 +437,7 @@ static int imx555_set_format(struct v4l2_subdev *sd,
 	format = v4l2_subdev_state_get_format(state, fmt->pad);
 	format->width = mode->width;
 	format->height = mode->height;
-	format->code = MEDIA_BUS_FMT_SGBRG10_1X10;
+	format->code = MEDIA_BUS_FMT_SGRBG10_1X10;
 	format->field = V4L2_FIELD_NONE;
 	format->colorspace = V4L2_COLORSPACE_RAW;
 	format->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
