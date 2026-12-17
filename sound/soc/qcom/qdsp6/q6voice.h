@@ -16,6 +16,9 @@ enum q6voice_path_type {
 
 struct q6voice;
 
+int q6voice_set_mute(struct q6voice *v, bool muted);
+bool q6voice_get_mute(struct q6voice *v);
+
 struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3);
 int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture);
 int q6voice_stop(struct q6voice *v, enum q6voice_path_type path, bool capture);

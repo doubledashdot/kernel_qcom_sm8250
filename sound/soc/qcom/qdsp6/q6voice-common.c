@@ -167,7 +167,7 @@ static void q6voice_session_callback(struct q6voice_session *s,
 	struct aprv2_ibasic_rsp_result_t *result = data->payload;
 	unsigned long flags;
 
-	if (data->hdr.opcode != APR_BASIC_RSP_RESULT)
+	if (data->hdr.opcode != APR_BASIC_RSP_RESULT || data->payload_size < sizeof(*result))
 		return; /* Not handled here */
 
 	dev_dbg(s->dev, "basic result: opcode %#x, status: %#x\n",
