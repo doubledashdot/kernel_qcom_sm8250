@@ -145,18 +145,20 @@ static int scm_reset_entry(unsigned int *scm_data,
 
 static int scm_update_entry(int level, s64 total_time, s64 busy_time,
 			    int context_count,
-			    struct devfreq_msm_adreno_tz_data *priv)
+			    struct devfreq_msm_adreno_tz_data *priv,
+			    int *level_offset)
 {
 	/* Make sure TZ reads the data we might have *just* stored */
 	wmb();
 
 	if (priv->ctxt_aware_enable)
-		return qcom_scm_dcvs_update_ca_v2(level, total_time, busy_time, context_count);
+		return qcom_scm_dcvs_update_ca_v2(level, total_time, busy_time,
+						  context_count, level_offset);
 	else if (priv->is_64)
-		return qcom_scm_dcvs_update_v2(level, total_time, busy_time);
+		return qcom_scm_dcvs_update_v2(level, total_time, busy_time, level_offset);
 
 	guard(mutex)(&tz_lock);
-	return qcom_scm_dcvs_update(level, total_time, busy_time);
+	return qcom_scm_dcvs_update(level, total_time, busy_time, level_offset);
 }
 
 /**
@@ -282,7 +284,7 @@ static int adreno_tz_get_target_freq(struct devfreq *devfreq,
 		return level;
 	}
 
-	/* Translate lo-to-hi (devfreq) into hi-to-to (TZ gov) */
+	/* Translate lo-to-hi (devfreq) into hi-to-lo (TZ gov) */
 	level = devfreq->profile->max_state - 1 - level;
 
 	/*
@@ -294,16 +296,16 @@ static int adreno_tz_get_target_freq(struct devfreq *devfreq,
 		level_offset = 0;
 		level = 0;
 	} else {
-		level_offset = scm_update_entry(level, priv->total_time,
-						priv->busy_time,
-						context_count, priv);
+		ret = scm_update_entry(level, priv->total_time, priv->busy_time,
+				       context_count, priv, &level_offset);
 	}
 
 	priv->total_time = 0;
 	priv->busy_time = 0;
+	if (ret)
+		return ret;
 
-	if (level_offset)
-		level += level_offset;
+	level += level_offset;
 
 	/* Translate hi-to-lo (TZ gov) into lo-to-hi (devfreq) */
 	level = devfreq->profile->max_state - 1 - level;
