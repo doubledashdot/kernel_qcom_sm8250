@@ -8,6 +8,7 @@
 #include <linux/soc/qcom/apr.h>
 #include "q6mvm.h"
 #include "q6voice-common.h"
+#include "q6voice-mhi.h"
 
 #define VSS_IMVM_CMD_CREATE_PASSIVE_CONTROL_SESSION	0x000110FF
 
@@ -136,6 +137,13 @@ int q6mvm_start(struct q6voice_session *mvm, bool state)
 }
 EXPORT_SYMBOL_GPL(q6mvm_start);
 
+static int q6mvm_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
+{
+	if (q6voice_mhi_response(data))
+		return 0;
+	return q6voice_common_callback(adev, data);
+}
+
 static int q6mvm_probe(struct apr_device *adev)
 {
 	int ret;
@@ -162,7 +170,7 @@ MODULE_DEVICE_TABLE(of, q6mvm_device_id);
 static struct apr_driver qcom_q6mvm_driver = {
 	.probe = q6mvm_probe,
 	.remove = q6mvm_remove,
-	.callback = q6voice_common_callback,
+	.callback = q6mvm_callback,
 	.driver = {
 		.name = "qcom-q6mvm",
 		.of_match_table = of_match_ptr(q6mvm_device_id),

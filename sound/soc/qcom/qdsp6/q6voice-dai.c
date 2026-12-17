@@ -228,7 +228,26 @@ static int q6voice_put_topology_kctrl(struct snd_kcontrol *kcontrol, struct snd_
 	return 1;
 }
 
+static int q6voice_capture_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+
+	value->value.integer.value[0] = !q6voice_get_mute(snd_soc_component_get_drvdata(c));
+	return 0;
+}
+
+static int q6voice_capture_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+
+	return q6voice_set_mute(snd_soc_component_get_drvdata(c), !value->value.integer.value[0]);
+}
+
 static const struct snd_kcontrol_new q6voice_kcontrols[] = {
+	SOC_SINGLE_BOOL_EXT("VoiceMMode1 Capture Switch", 0,
+			    q6voice_capture_get, q6voice_capture_put),
 	SOC_SINGLE_EXT("VoiceMMode1 TX Topology", VOICEMMODE1, 1, S32_MAX, 0,
 		       q6voice_get_topology_kctrl, q6voice_put_topology_kctrl),
 	SOC_SINGLE_EXT("VoiceMMode1 RX Topology", VOICEMMODE1, 0, S32_MAX, 0,

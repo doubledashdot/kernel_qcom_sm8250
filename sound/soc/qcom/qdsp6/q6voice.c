@@ -12,6 +12,7 @@
 #include "q6cvs.h"
 #include "q6mvm.h"
 #include "q6voice-common.h"
+#include "q6voice-mhi.h"
 
 #define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS		0x00010F71
 #define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT		0x00010F77
@@ -27,6 +28,7 @@ struct q6voice_path {
 	enum q6voice_path_type type;
 	int tx_port, rx_port;
 	u32 tx_topo, rx_topo;
+	bool muted;
 	/* Serialize access to voice path session */
 	struct mutex lock;
 	struct q6voice_path_runtime *runtime;
@@ -52,8 +54,8 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	struct q6voice_session *cvp;
 
 	cvp = q6cvp_session_create_v3(type, tx_port, rx_port, tx_topo, rx_topo);
-	if (cvp == NULL)
-		return NULL;
+	if (IS_ERR(cvp))
+		return cvp;
 
 	q6cvp_send_channel_info(cvp, false);
 	q6cvp_send_channel_info(cvp, true);
@@ -65,6 +67,50 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 
 	return cvp;
 }
+
+static int q6voice_mute_tx(struct q6voice_session *cvp, bool muted)
+{
+	struct {
+		struct apr_hdr hdr;
+		u16 direction;
+		u16 mute;
+		u16 ramp_ms;
+	} __packed cmd = {
+		.hdr.pkt_size = sizeof(cmd),
+		.hdr.opcode = 0x0001138b,
+		.mute = muted,
+		.ramp_ms = 20,
+	};
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+
+int q6voice_set_mute(struct q6voice *v, bool muted)
+{
+	struct q6voice_path *p = &v->paths[Q6VOICE_PATH_VOICEMMODE1];
+	int ret;
+
+	guard(mutex)(&p->lock);
+	if (p->muted == muted)
+		return 0;
+	if (p->runtime && p->runtime->started == 3) {
+		ret = q6voice_mute_tx(p->runtime->sessions[Q6VOICE_SERVICE_CVP], muted);
+		if (ret)
+			return ret;
+	}
+	p->muted = muted;
+	return 1;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_mute);
+
+bool q6voice_get_mute(struct q6voice *v)
+{
+	struct q6voice_path *p = &v->paths[Q6VOICE_PATH_VOICEMMODE1];
+
+	guard(mutex)(&p->lock);
+	return p->muted;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_mute);
 
 static int q6voice_path_start(struct q6voice_path *p)
 {
@@ -112,6 +158,12 @@ static int q6voice_path_start(struct q6voice_path *p)
 		goto attach_err;
 	}
 
+	if (p->muted) {
+		ret = q6voice_mute_tx(cvp, true);
+		if (ret)
+			goto attach_err;
+	}
+
 	ret = q6mvm_start(mvm, true);
 	if (ret) {
 		dev_err(dev, "failed to start voice: %d\n", ret);
@@ -136,7 +188,7 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
 
 	mutex_lock(&p->lock);
 	if (!p->runtime) {
-		p->runtime = kzalloc(sizeof(*p), GFP_KERNEL);
+		p->runtime = kzalloc_obj(*p->runtime);
 		if (!p->runtime) {
 			ret = -ENOMEM;
 			goto out;
@@ -154,8 +206,16 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
 	if (p->runtime->started != 3)
 		goto out;
 
+	ret = q6voice_mhi_get(v->dev);
+	if (ret) {
+		p->runtime->started &= ~BIT(capture);
+		dev_err(v->dev, "voice mailbox unavailable: %d\n", ret);
+		goto out;
+	}
+
 	ret = q6voice_path_start(p);
 	if (ret) {
+		q6voice_mhi_put(v->dev);
 		p->runtime->started &= ~BIT(capture);
 		dev_err(v->dev, "failed to start path %d: %d\n", path, ret);
 		goto out;
@@ -187,6 +247,7 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	ret = q6cvp_enable(cvp, false);
 	if (ret)
 		dev_err(dev, "failed to disable cvp: %d\n", ret);
+	q6voice_mhi_put(dev);
 }
 
 static void q6voice_path_destroy(struct q6voice_path *p)
