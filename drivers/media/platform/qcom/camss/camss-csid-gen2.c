@@ -47,6 +47,11 @@
 #define		IRQ_CMD_CLEAR	0
 #define		IRQ_CMD_SET	4
 
+#define CSID_CSI2_RX_LANE_MISR(n)	(0x150 + 4 * (n))
+#define CSID_CSI2_RX_TOTAL_PKTS		0x160
+#define CSID_CSI2_RX_STATS_ECC		0x164
+#define CSID_CSI2_RX_TOTAL_CRC_ERR	0x168
+
 #define CSID_CSI2_RX_CFG0	0x100
 #define		CSI2_RX_CFG0_NUM_ACTIVE_LANES	0
 #define		CSI2_RX_CFG0_DL0_INPUT_SEL	4
@@ -324,6 +329,25 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
 }
 
+static void csid_log_rx_stats(struct csid_device *csid)
+{
+	void __iomem *base = csid->base;
+
+	if (csid->camss->res->version != CAMSS_8250)
+		return;
+
+	dev_info(csid->camss->dev,
+		 "CSID%u C-PHY cfg=%#x irq=%#x packets=%u ecc=%#x crc=%u misr=%08x/%08x/%08x\n",
+		 csid->id, readl_relaxed(base + CSID_CSI2_RX_CFG0),
+		 readl_relaxed(base + CSID_CSI2_RX_IRQ_STATUS),
+		 readl_relaxed(base + CSID_CSI2_RX_TOTAL_PKTS),
+		 readl_relaxed(base + CSID_CSI2_RX_STATS_ECC),
+		 readl_relaxed(base + CSID_CSI2_RX_TOTAL_CRC_ERR),
+		 readl_relaxed(base + CSID_CSI2_RX_LANE_MISR(0)),
+		 readl_relaxed(base + CSID_CSI2_RX_LANE_MISR(1)),
+		 readl_relaxed(base + CSID_CSI2_RX_LANE_MISR(2)));
+}
+
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
@@ -425,6 +449,7 @@ static void csid_subdev_init(struct csid_device *csid)
 }
 
 const struct csid_hw_ops csid_ops_gen2 = {
+	.log_rx_stats = csid_log_rx_stats,
 	.configure_stream = csid_configure_stream,
 	.configure_testgen_pattern = csid_configure_testgen_pattern,
 	.hw_version = csid_hw_version,
