@@ -1513,3 +1513,37 @@
 	/delete-node/ opp-403200000;
 	/delete-node/ opp-518400000;
 };
+
+&{/thermal-zones/cpu7-top-thermal} {
+	trips {
+		cpu7_top_warm: trip-point2 {
+			temperature = <80000>;
+			hysteresis = <3000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map2 {
+			trip = <&cpu7_top_warm>;
+			cooling-device = <&cpu7 1 4>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu7-bottom-thermal} {
+	trips {
+		cpu7_bottom_warm: trip-point2 {
+			temperature = <80000>;
+			hysteresis = <3000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map2 {
+			trip = <&cpu7_bottom_warm>;
+			cooling-device = <&cpu7 1 4>;
+		};
+	};
+};
