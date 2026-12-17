@@ -49,6 +49,15 @@
 #define		IRQ_CMD_CLEAR	0
 #define		IRQ_CMD_SET	4
 
+#define CSID_CSI2_RX_CAPTURE_CTRL	0x108
+#define		RX_CAPTURE_LONG_EN	BIT(0)
+#define		RX_CAPTURE_SHORT_EN	BIT(1)
+#define		RX_CAPTURE_LONG_DT	4
+#define		RX_CAPTURE_LONG_VC	10
+#define		RX_CAPTURE_SHORT_VC	15
+#define CSID_CSI2_RX_UNMAPPED_HDR	0x120
+#define CSID_CSI2_RX_SHORT_HDR		0x128
+#define CSID_CSI2_RX_LONG_HDR		0x130
 #define CSID_CSI2_RX_LANE_MISR(n)	(0x150 + 4 * (n))
 #define CSID_CSI2_RX_TOTAL_PKTS		0x160
 #define CSID_CSI2_RX_STATS_ECC		0x164
@@ -128,6 +137,12 @@
 							+ 0x100 * (rdi))
 #define CSID_RDI_RPP_LINE_DROP_PERIOD(rdi)		((csid_is_lite(csid) ? 0x230 : 0x330)\
 							+ 0x100 * (rdi))
+
+#define CSID_RDI_STATUS(rdi)			(CSID_RDI_CFG0(rdi) + 0x50)
+#define CSID_RDI_SOF(rdi)			(CSID_RDI_CFG0(rdi) + 0x90)
+#define CSID_RDI_EOF(rdi)			(CSID_RDI_CFG0(rdi) + 0xa0)
+#define CSID_RDI_BYTES_PING(rdi)		(CSID_RDI_CFG0(rdi) + 0xe0)
+#define CSID_RDI_BYTES_PONG(rdi)		(CSID_RDI_CFG0(rdi) + 0xe4)
 
 #define CSID_TPG_CTRL		0x600
 #define		TPG_CTRL_TEST_EN		0
@@ -291,6 +306,14 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	 */
 	u8 dt_id = port & 0x03;
 
+	if (csid->camss->res->version == CAMSS_8250 && csid->phy.cphy) {
+		val = RX_CAPTURE_LONG_EN | RX_CAPTURE_SHORT_EN;
+		val |= format->data_type << RX_CAPTURE_LONG_DT;
+		val |= vc << RX_CAPTURE_LONG_VC;
+		val |= vc << RX_CAPTURE_SHORT_VC;
+		writel_relaxed(enable ? val : 0, csid->base + CSID_CSI2_RX_CAPTURE_CTRL);
+	}
+
 	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
 	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
@@ -356,6 +379,8 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 static void csid_log_rx_stats(struct csid_device *csid)
 {
 	void __iomem *base = csid->base;
+	unsigned int i;
+	u32 header;
 
 	if (csid->camss->res->version != CAMSS_8250)
 		return;
@@ -370,6 +395,29 @@ static void csid_log_rx_stats(struct csid_device *csid)
 		 readl_relaxed(base + CSID_CSI2_RX_LANE_MISR(0)),
 		 readl_relaxed(base + CSID_CSI2_RX_LANE_MISR(1)),
 		 readl_relaxed(base + CSID_CSI2_RX_LANE_MISR(2)));
+
+	writel_relaxed(0, base + CSID_CSI2_RX_CAPTURE_CTRL);
+	header = readl_relaxed(base + CSID_CSI2_RX_LONG_HDR);
+	dev_info(csid->camss->dev,
+		 "CSID%u VC=%u DT=%#x WC=%u short=%#x unmapped=%#x\n",
+		 csid->id, header >> 22, (header >> 16) & 0x3f, header & 0xffff,
+		 readl_relaxed(base + CSID_CSI2_RX_SHORT_HDR),
+		 readl_relaxed(base + CSID_CSI2_RX_UNMAPPED_HDR));
+
+	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++) {
+		if (!(csid->phy.en_vc & BIT(i)))
+			continue;
+
+		dev_info(csid->camss->dev,
+			 "CSID%u RDI%u cfg=%#x irq=%#x status=%#x sof=%#x eof=%#x bytes=%u/%u\n",
+			 csid->id, i, readl_relaxed(base + CSID_RDI_CFG0(i)),
+			 readl_relaxed(base + CSID_CSI2_RDIN_IRQ_STATUS(i)),
+			 readl_relaxed(base + CSID_RDI_STATUS(i)),
+			 readl_relaxed(base + CSID_RDI_SOF(i)),
+			 readl_relaxed(base + CSID_RDI_EOF(i)),
+			 readl_relaxed(base + CSID_RDI_BYTES_PING(i)),
+			 readl_relaxed(base + CSID_RDI_BYTES_PONG(i)));
+	}
 }
 
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
