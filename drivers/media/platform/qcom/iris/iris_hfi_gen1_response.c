@@ -672,6 +672,10 @@ static const struct iris_hfi_gen1_response_pkt_info pkt_infos[] = {
 	 .pkt_sz = sizeof(struct hfi_msg_session_hdr_pkt),
 	},
 	{
+	 .pkt = HFI_MSG_SYS_SESSION_ABORT,
+	 .pkt_sz = sizeof(struct hfi_msg_session_hdr_pkt),
+	},
+	{
 	 .pkt = HFI_MSG_SESSION_LOAD_RESOURCES,
 	 .pkt_sz = sizeof(struct hfi_msg_session_hdr_pkt),
 	},
