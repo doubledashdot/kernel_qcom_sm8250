@@ -359,6 +359,8 @@
 	fuel-gauge@36 {
 		compatible = "maxim,max77705-battery";
 		reg = <0x36>;
+		io-channels = <&pm8150l_adc ADC5_GPIO1_100K_PU>;
+		io-channel-names = "batt-temp";
 		interrupt-parent = <&max77705>;
 		interrupts = <2>;
 		maxim,rsns-microohm = <5000>;
