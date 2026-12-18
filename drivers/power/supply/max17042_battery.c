@@ -143,6 +143,15 @@ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
 		if (ret < 0)
 			return ret;
 
+		/* The PM8150L thermistor table saturates at -40 C. */
+		if (millicelsius == -40000 &&
+		    of_device_is_compatible(chip->dev->of_node, "maxim,max77705-battery")) {
+			usleep_range(2000, 3000);
+			ret = iio_read_channel_processed(chip->batt_temp, &millicelsius);
+			if (ret < 0)
+				return ret;
+		}
+
 		*temp = DIV_ROUND_CLOSEST(millicelsius, 100);
 		return 0;
 	}
