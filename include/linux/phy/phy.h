@@ -60,7 +60,14 @@ enum phy_ufs_state {
 	PHY_UFS_HIBERN8_EXIT,
 };
 
+/* PCIe link retained by firmware while the host releases clock votes. */
+enum phy_pcie_state {
+	PHY_PCIE_RETENTION_ENTER,
+	PHY_PCIE_RETENTION_EXIT,
+};
+
 union phy_notify {
+	enum phy_pcie_state pcie_state;
 	enum phy_ufs_state ufs_state;
 };
 
