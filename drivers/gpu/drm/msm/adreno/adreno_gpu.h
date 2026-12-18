@@ -234,6 +234,7 @@ struct adreno_gpu {
 		FW_LOCATION_LEGACY,    /* /lib/firmware/$fwfile */
 		FW_LOCATION_HELPER,
 	} fwloc;
+	bool r8q_use_stock_zap;
 
 	/* firmware: */
 	const struct firmware *fw[ADRENO_FW_MAX];
