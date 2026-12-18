@@ -12,10 +12,12 @@
 
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/gcd.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/limits.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
@@ -380,22 +382,74 @@ static int imx555_enum_frame_interval(struct v4l2_subdev *sd,
 {
 	unsigned int i;
 
-	/*
-	 * One interval per frame size: index enumerates intervals for
-	 * the given size, not modes, so only index 0 is valid here.
-	 */
-	if (fie->index || fie->code != MEDIA_BUS_FMT_SGRBG10_1X10)
+	if (fie->code != MEDIA_BUS_FMT_SGRBG10_1X10)
 		return -EINVAL;
 
 	for (i = 0; i < ARRAY_SIZE(imx555_modes); i++) {
-		if (fie->width == imx555_modes[i].width &&
-		    fie->height == imx555_modes[i].height) {
-			fie->interval.numerator = 1;
-			fie->interval.denominator = imx555_modes[i].fps;
-			return 0;
-		}
+		const struct imx555_mode *mode = &imx555_modes[i];
+
+		if (fie->width != mode->width || fie->height != mode->height)
+			continue;
+
+		/* The binned modes can also run at 30 fps with extra blanking. */
+		if (fie->index > 1 || (fie->index && mode->fps <= 30))
+			return -EINVAL;
+
+		fie->interval.numerator = 1;
+		fie->interval.denominator = fie->index ? 30 : mode->fps;
+		return 0;
 	}
+
 	return -EINVAL;
+}
+
+static int imx555_get_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct imx555 *sensor = to_imx555(sd);
+	const struct imx555_mode *mode = sensor->mode;
+	u32 hts, vts, line_rate, divisor;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+
+	hts = mode->width + sensor->hblank->val;
+	vts = mode->height + sensor->vblank->val;
+	/* The pixel rate exceeds 32 bits, but the line rate fits. */
+	line_rate = DIV_ROUND_CLOSEST_ULL(mode->pixel_rate, hts);
+	divisor = gcd(vts, line_rate);
+	fi->interval.numerator = vts / divisor;
+	fi->interval.denominator = line_rate / divisor;
+
+	return 0;
+}
+
+static int imx555_set_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct imx555 *sensor = to_imx555(sd);
+	const struct imx555_mode *mode = sensor->mode;
+	u64 hts, denominator, vts;
+	int ret;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE ||
+	    !fi->interval.numerator || !fi->interval.denominator)
+		return -EINVAL;
+
+	hts = mode->width + sensor->hblank->val;
+	denominator = hts * fi->interval.denominator;
+	vts = mul_u64_add_u64_div_u64(mode->pixel_rate, fi->interval.numerator,
+				      denominator / 2, denominator);
+	vts = clamp_t(u64, vts, mode->vts, U16_MAX);
+
+	/* The active state and controls share the same lock. */
+	ret = __v4l2_ctrl_s_ctrl(sensor->vblank, vts - mode->height);
+	if (ret)
+		return ret;
+
+	return imx555_get_frame_interval(sd, state, fi);
 }
 
 static const struct imx555_mode *imx555_find_mode(u32 width, u32 height)
@@ -479,6 +533,8 @@ static const struct v4l2_subdev_pad_ops imx555_pad_ops = {
 	.enum_mbus_code = imx555_enum_mbus_code,
 	.enum_frame_size = imx555_enum_frame_size,
 	.enum_frame_interval = imx555_enum_frame_interval,
+	.get_frame_interval = imx555_get_frame_interval,
+	.set_frame_interval = imx555_set_frame_interval,
 	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = imx555_set_format,
 };
