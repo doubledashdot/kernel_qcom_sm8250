@@ -3079,13 +3079,68 @@ static const struct acpi_device_id ufs_qcom_acpi_match[] = {
 MODULE_DEVICE_TABLE(acpi, ufs_qcom_acpi_match);
 #endif
 
+#ifdef CONFIG_PM_SLEEP
+static int ufs_qcom_suspend_late(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct dev_pm_opp *opp;
+	unsigned int pstate;
+	int ret;
+
+	/*
+	 * Runtime PM already drops the genpd vote. During system sleep the
+	 * SM8250 UFS GDSC can instead keep CX and MX at the last UFS OPP
+	 * even after ufshcd_system_suspend() has stopped the clocks.
+	 */
+	if (!of_device_is_compatible(dev->of_node, "qcom,sm8250-ufshc") ||
+	    !hba->use_pm_opp || !hba->is_powered || pm_runtime_suspended(dev) ||
+	    !hba->clk_scaling.target_freq)
+		return 0;
+
+	opp = dev_pm_opp_find_freq_exact_indexed(dev, hba->clk_scaling.target_freq,
+						 0, true);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+
+	pstate = dev_pm_opp_get_required_pstate(opp, 0);
+	dev_pm_opp_put(opp);
+	if (!pstate)
+		return 0;
+
+	ret = dev_pm_domain_set_performance_state(dev, 0);
+	if (!ret)
+		host->suspend_pstate = pstate;
+
+	return ret;
+}
+
+static int ufs_qcom_system_resume(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	int ret;
+
+	/* Restore the required corner before enabling the controller clocks. */
+	if (host->suspend_pstate) {
+		ret = dev_pm_domain_set_performance_state(dev, host->suspend_pstate);
+		if (ret)
+			return ret;
+		host->suspend_pstate = 0;
+	}
+
+	return ufshcd_system_resume(dev);
+}
+#endif
+
 static const struct dev_pm_ops ufs_qcom_pm_ops = {
 	SET_RUNTIME_PM_OPS(ufshcd_runtime_suspend, ufshcd_runtime_resume, NULL)
 	.prepare	 = ufshcd_suspend_prepare,
 	.complete	 = ufshcd_resume_complete,
 #ifdef CONFIG_PM_SLEEP
 	.suspend         = ufshcd_system_suspend,
-	.resume          = ufshcd_system_resume,
+	.suspend_late    = ufs_qcom_suspend_late,
+	.resume          = ufs_qcom_system_resume,
 	.freeze          = ufshcd_system_freeze,
 	.restore         = ufshcd_system_restore,
 	.thaw            = ufshcd_system_thaw,
