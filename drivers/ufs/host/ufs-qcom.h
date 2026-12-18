@@ -343,6 +343,7 @@ struct ufs_qcom_host {
 	struct qcom_ice *ice;
 #endif
 	u32 caps;
+	unsigned int suspend_pstate;
 	void __iomem *dev_ref_clk_ctrl_mmio;
 	bool is_dev_ref_clk_enabled;
 	struct ufs_hw_version hw_ver;
