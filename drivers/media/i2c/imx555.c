@@ -407,12 +407,12 @@ static int imx555_enum_frame_interval(struct v4l2_subdev *sd,
 		if (fie->width != mode->width || fie->height != mode->height)
 			continue;
 
-		/* The binned modes can also run at 30 fps with extra blanking. */
-		if (fie->index > 1 || (fie->index && mode->fps <= 30))
+		/* Double the frame length at each step down to 30 fps. */
+		if (fie->index >= 32 || (mode->fps >> fie->index) < 30)
 			return -EINVAL;
 
 		fie->interval.numerator = 1;
-		fie->interval.denominator = fie->index ? 30 : mode->fps;
+		fie->interval.denominator = mode->fps >> fie->index;
 		return 0;
 	}
 
