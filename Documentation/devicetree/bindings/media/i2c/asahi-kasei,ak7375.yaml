@@ -4,14 +4,14 @@
 $id: http://devicetree.org/schemas/media/i2c/asahi-kasei,ak7375.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Asahi Kasei Microdevices AK73xx voice coil lens actuators
+title: Asahi Kasei AK73xx and Dongwoon DW9825A voice coil lens actuators
 
 maintainers:
   - Tianshu Qiu <tian.shu.qiu@intel.com>
 
 description:
-  The AK7345, AK7375 and AK7377 are I2C-controlled voice coil motor
-  (VCM) camera lens actuators.
+  The AK7345, AK7375, AK7377 and DW9825A are I2C-controlled voice coil
+  motor (VCM) camera lens actuators.
 
 properties:
   compatible:
@@ -19,11 +19,12 @@ properties:
       - asahi-kasei,ak7345
       - asahi-kasei,ak7375
       - asahi-kasei,ak7377
+      - dongwoon,dw9825a
 
   nvmem-cells:
     description: |
       Samsung autofocus calibration record containing 44 bytes of data
-      followed by their little-endian CRC32. The infinity and 10 cm DAC
+      followed by their little-endian CRC32. The infinity and near focus DAC
       codes are little-endian 32-bit words at offsets 4 and 16.
     maxItems: 1
 
@@ -52,7 +53,9 @@ dependencies:
 if:
   properties:
     compatible:
-      const: asahi-kasei,ak7377
+      enum:
+        - asahi-kasei,ak7377
+        - dongwoon,dw9825a
 else:
   properties:
     nvmem-cells: false
