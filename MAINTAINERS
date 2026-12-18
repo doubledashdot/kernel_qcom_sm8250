@@ -21842,7 +21842,9 @@ L:	linux-arm-msm@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/pci/qcom,*.yaml
 F:	drivers/pci/controller/dwc/pcie-qcom-common.c
+F:	drivers/pci/controller/dwc/pcie-qcom-drv.[ch]
 F:	drivers/pci/controller/dwc/pcie-qcom.c
+F:	include/linux/pci-qcom-drv.h
 
 PCIE DRIVER FOR RENESAS RZ/G3S SERIES
 M:	Claudiu Beznea <claudiu.beznea.uj@bp.renesas.com>
