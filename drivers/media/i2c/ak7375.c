@@ -69,6 +69,7 @@ static const struct ak73xx_chipdef ak7375_cdef = {
 	.power_delay_us	= 10000,
 };
 
+/* The DW9825A uses the same 9-bit position and mode registers. */
 static const struct ak73xx_chipdef ak7377_cdef = {
 	.reg_position	= 0x0,
 	.reg_cont	= 0x2,
@@ -179,7 +180,7 @@ struct ak7377_samsung_calibration {
 	__le32 reserved;
 	__le32 infinity;
 	__le32 unused[2];
-	__le32 macro_10cm;
+	__le32 near_focus;
 	__le32 padding[6];
 	__le32 crc;
 };
@@ -213,7 +214,7 @@ static int ak7377_read_calibration(struct device *dev, u32 *far, u32 *near)
 	}
 
 	pan = le32_to_cpu(cal->infinity);
-	macro = le32_to_cpu(cal->macro_10cm);
+	macro = le32_to_cpu(cal->near_focus);
 	if (pan >= macro || macro > ak7377_cdef.focus_pos_max) {
 		ret = -ERANGE;
 		goto out;
@@ -417,6 +418,7 @@ static const struct of_device_id ak7375_of_table[] = {
 	{ .compatible = "asahi-kasei,ak7345", .data = &ak7345_cdef, },
 	{ .compatible = "asahi-kasei,ak7375", .data = &ak7375_cdef, },
 	{ .compatible = "asahi-kasei,ak7377", .data = &ak7377_cdef, },
+	{ .compatible = "dongwoon,dw9825a", .data = &ak7377_cdef, },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, ak7375_of_table);
