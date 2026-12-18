@@ -36,8 +36,10 @@
 
 #define IMX555_REG_REVISION	CCI_REG8(0x0018)
 #define IMX555_REG_MODE		CCI_REG8(0x0100)
+#define IMX555_REG_GROUP_HOLD	CCI_REG8(0x0104)
 #define IMX555_REG_EXPOSURE	CCI_REG16(0x0202)
 #define IMX555_REG_ANALOG_GAIN	CCI_REG16(0x0204)
+#define IMX555_REG_SHORT_EXPOSURE	CCI_REG16(0x0224)
 #define IMX555_REG_VTS		CCI_REG16(0x0340)
 #define IMX555_REG_HTS		CCI_REG16(0x0342)
 
@@ -71,6 +73,7 @@ struct imx555_mode {
 	u64 pixel_rate;	/* hts * vts * fps, keeps line time consistent */
 	u32 fps;	/* nominal frame rate at default vblank */
 	u32 exposure_offset; /* vts - max exposure, from the stock table */
+	bool dual_exposure;
 	const struct cci_reg_sequence *regs;
 	u32 num_regs;
 };
@@ -84,6 +87,7 @@ static const struct imx555_mode imx555_modes[] = {
 		.hts = 11440, .vts = 12752,
 		.pixel_rate = 11440ULL * 12752 * 30,
 		.fps = 30, .exposure_offset = 32,
+		.dual_exposure = true,
 		.regs = imx555_mode_4032x3024,
 		.num_regs = ARRAY_SIZE(imx555_mode_4032x3024),
 	},
@@ -92,6 +96,7 @@ static const struct imx555_mode imx555_modes[] = {
 		.hts = 11440, .vts = 12752,
 		.pixel_rate = 11440ULL * 12752 * 30,
 		.fps = 30, .exposure_offset = 32,
+		.dual_exposure = true,
 		.regs = imx555_mode_4032x2268,
 		.num_regs = ARRAY_SIZE(imx555_mode_4032x2268),
 	},
@@ -150,6 +155,30 @@ static inline struct imx555 *to_imx555(struct v4l2_subdev *sd)
 	return container_of(sd, struct imx555, subdev);
 }
 
+static int imx555_set_exposure(struct imx555 *sensor, u32 exposure)
+{
+	struct regmap *map = sensor->regmap;
+	int ret, release;
+
+	if (!sensor->mode->dual_exposure)
+		return cci_write(map, IMX555_REG_EXPOSURE, exposure, NULL);
+
+	/*
+	 * Full-resolution modes interleave two exposures in the Bayer
+	 * mosaic. Keep them equal for a single SDR image and latch both
+	 * on the same frame boundary.
+	 */
+	ret = cci_write(map, IMX555_REG_GROUP_HOLD, 1, NULL);
+	if (ret)
+		return ret;
+
+	cci_write(map, IMX555_REG_EXPOSURE, exposure, &ret);
+	cci_write(map, IMX555_REG_SHORT_EXPOSURE, exposure, &ret);
+	release = cci_write(map, IMX555_REG_GROUP_HOLD, 0, NULL);
+
+	return ret ?: release;
+}
+
 static int imx555_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx555 *sensor = container_of(ctrl->handler, struct imx555,
@@ -171,8 +200,7 @@ static int imx555_s_ctrl(struct v4l2_ctrl *ctrl)
 
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
-		ret = cci_write(sensor->regmap, IMX555_REG_EXPOSURE,
-				ctrl->val, NULL);
+		ret = imx555_set_exposure(sensor, ctrl->val);
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
 		ret = cci_write(sensor->regmap, IMX555_REG_ANALOG_GAIN,
