@@ -4076,6 +4076,7 @@ struct qmp_pcie {
 	struct clk_bulk_data *clks;
 	struct clk_bulk_data pipe_clks[2];
 	int num_pipe_clks;
+	bool retained;
 
 	struct reset_control_bulk_data *resets;
 	struct reset_control *nocsr_reset;
@@ -5916,9 +5917,59 @@ static int qmp_pcie_enable(struct phy *phy)
 	return ret;
 }
 
+/*
+ * On SM8250 the modem PHY and host vote for the same PIPE and CFG AHB
+ * branches. Keep the PLL, reference and supplies up during a firmware
+ * handoff. The host holds both clocks while this callback runs.
+ */
+static int qmp_pcie_notify_state(struct phy *phy, union phy_notify state)
+{
+	struct qmp_pcie *qmp = phy_get_drvdata(phy);
+	struct clk_bulk_data shared[2];
+	int i, ret;
+
+	if (qmp->mode != PHY_MODE_PCIE_RC ||
+	    !of_device_is_compatible(qmp->dev->of_node, "qcom,sm8250-qmp-modem-pcie-phy"))
+		return -EOPNOTSUPP;
+
+	i = match_string(qmp_pciephy_clk_l, ARRAY_SIZE(qmp_pciephy_clk_l), "cfg_ahb");
+	if (i < 0 || !qmp->clks[i].clk || !qmp->pipe_clks[0].clk)
+		return -ENODEV;
+
+	shared[0] = qmp->clks[i];
+	shared[1] = qmp->pipe_clks[0];
+
+	switch (state.pcie_state) {
+	case PHY_PCIE_RETENTION_ENTER:
+		if (!qmp->retained) {
+			clk_bulk_disable(ARRAY_SIZE(shared), shared);
+			qmp->retained = true;
+		}
+		return 0;
+	case PHY_PCIE_RETENTION_EXIT:
+		if (!qmp->retained)
+			return 0;
+		ret = clk_bulk_enable(ARRAY_SIZE(shared), shared);
+		if (!ret)
+			qmp->retained = false;
+		return ret;
+	default:
+		return -EINVAL;
+	}
+}
+
 static int qmp_pcie_disable(struct phy *phy)
 {
+	struct qmp_pcie *qmp = phy_get_drvdata(phy);
 	int ret;
+
+	if (qmp->retained) {
+		union phy_notify state = { .pcie_state = PHY_PCIE_RETENTION_EXIT };
+
+		ret = qmp_pcie_notify_state(phy, state);
+		if (ret)
+			return ret;
+	}
 
 	ret = qmp_pcie_power_off(phy);
 	if (ret)
@@ -5948,6 +5999,7 @@ static const struct phy_ops qmp_pcie_phy_ops = {
 	.power_on	= qmp_pcie_enable,
 	.power_off	= qmp_pcie_disable,
 	.set_mode	= qmp_pcie_set_mode,
+	.notify_phystate = qmp_pcie_notify_state,
 	.owner		= THIS_MODULE,
 };
 
