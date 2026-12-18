@@ -673,6 +673,8 @@ void mhi_unprepare_after_power_down(struct mhi_controller *mhi_cntrl);
  * @mhi_cntrl: MHI controller
  */
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl);
+int mhi_pm_fast_suspend(struct mhi_controller *cntrl, enum mhi_state *saved);
+int mhi_pm_fast_resume(struct mhi_controller *cntrl, enum mhi_state saved);
 
 /**
  * mhi_pm_resume - Resume MHI from suspended state

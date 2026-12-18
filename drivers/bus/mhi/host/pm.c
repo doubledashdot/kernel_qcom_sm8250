@@ -856,9 +856,126 @@ void mhi_pm_st_worker(struct work_struct *work)
 	}
 }
 
+static void mhi_pm_notify_lpm(struct mhi_controller *cntrl, enum mhi_callback reason)
+{
+	struct mhi_chan *chan, *tmp;
+
+	list_for_each_entry_safe(chan, tmp, &cntrl->lpm_chans, node) {
+		mutex_lock(&chan->mutex);
+		if (chan->mhi_dev)
+			mhi_notify(chan->mhi_dev, reason);
+		mutex_unlock(&chan->mutex);
+	}
+}
+
+/*
+ * Only the host transitions through M3. Some SDX55 firmware stays in
+ * M0 even with no pending transfers. M2 requires an M1 event from the
+ * endpoint, so never manufacture that transition on a timeout.
+ */
+int mhi_pm_fast_suspend(struct mhi_controller *cntrl, enum mhi_state *saved)
+{
+	struct mhi_event *ctrl = cntrl->mhi_event;
+	enum mhi_pm_state state;
+	enum mhi_state hw_state = MHI_STATE_MAX;
+	int ret = -EAGAIN;
+
+	if (!cntrl->no_m3 || !ctrl || ctrl->offload_ev || ctrl->cl_manage)
+		return -EOPNOTSUPP;
+
+	wait_event_timeout(cntrl->state_event,
+			   READ_ONCE(cntrl->dev_state) == MHI_STATE_M2,
+			   msecs_to_jiffies(20));
+
+	tasklet_disable(&ctrl->task);
+	write_lock_irq(&cntrl->pm_lock);
+	state = cntrl->pm_state;
+	if (cntrl->ee != MHI_EE_AMSS || cntrl->wake_set ||
+	    atomic_read(&cntrl->pending_pkts) || atomic_read(&cntrl->dev_wake)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	if (!((state == MHI_PM_M0 && cntrl->dev_state == MHI_STATE_M0) ||
+	      (state == MHI_PM_M2 && cntrl->dev_state == MHI_STATE_M2)))
+		goto unlock;
+
+	/* A queued M1 or a firmware reset can make cached M0 stale. */
+	if (state == MHI_PM_M0) {
+		hw_state = mhi_get_mhi_state(cntrl);
+		if (hw_state != MHI_STATE_M0) {
+			ret = -EBUSY;
+			goto unlock;
+		}
+	}
+
+	*saved = cntrl->dev_state;
+	if ((state == MHI_PM_M2 && mhi_tryset_pm_state(cntrl, MHI_PM_M0) != MHI_PM_M0) ||
+	    mhi_tryset_pm_state(cntrl, MHI_PM_M3_ENTER) != MHI_PM_M3_ENTER ||
+	    mhi_tryset_pm_state(cntrl, MHI_PM_M3) != MHI_PM_M3) {
+		cntrl->pm_state = state;
+		goto unlock;
+	}
+
+	ret = 0;
+unlock:
+	write_unlock_irq(&cntrl->pm_lock);
+	tasklet_enable(&ctrl->task);
+	if (!ret) {
+		mhi_irq_handler(0, ctrl);
+		mhi_pm_notify_lpm(cntrl, MHI_CB_LPM_ENTER);
+	} else {
+		dev_info_ratelimited(cntrl->cntrl_dev,
+				     "Fast suspend skipped: pm=%#x dev=%u hw=%u wake=%d votes=%d pending=%d\n",
+				     state, READ_ONCE(cntrl->dev_state), hw_state,
+				     READ_ONCE(cntrl->wake_set), atomic_read(&cntrl->dev_wake),
+				     atomic_read(&cntrl->pending_pkts));
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_pm_fast_suspend);
+
+int mhi_pm_fast_resume(struct mhi_controller *cntrl, enum mhi_state saved)
+{
+	struct mhi_event *ctrl = cntrl->mhi_event;
+	int i, ret = -EIO;
+
+	mhi_pm_notify_lpm(cntrl, MHI_CB_LPM_EXIT);
+	tasklet_disable(&ctrl->task);
+	write_lock_irq(&cntrl->pm_lock);
+	if (cntrl->pm_state != MHI_PM_M3 || cntrl->dev_state != saved ||
+	    cntrl->ee != MHI_EE_AMSS)
+		goto unlock;
+
+	if (saved == MHI_STATE_M2) {
+		cntrl->pm_state = MHI_PM_M2;
+		cntrl->wake_get(cntrl, true);
+		cntrl->wake_put(cntrl, true);
+		ret = 0;
+	} else if (saved == MHI_STATE_M0 &&
+		   mhi_tryset_pm_state(cntrl, MHI_PM_M3_EXIT) == MHI_PM_M3_EXIT) {
+		ret = 0;
+	}
+unlock:
+	write_unlock_irq(&cntrl->pm_lock);
+	if (!ret && saved == MHI_STATE_M0)
+		ret = mhi_pm_m0_transition(cntrl);
+	tasklet_enable(&ctrl->task);
+	if (ret)
+		return ret;
+
+	/* Replay events produced while the host was unable to receive MSI. */
+	for (i = 0; i < cntrl->total_ev_rings; i++)
+		if (!ctrl[i].offload_ev)
+			mhi_irq_handler(0, &ctrl[i]);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mhi_pm_fast_resume);
+
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 {
-	struct mhi_chan *itr, *tmp;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	enum mhi_pm_state new_state;
 	int ret;
@@ -949,13 +1066,7 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 		}
 	}
 
-	/* Notify clients about entering LPM */
-	list_for_each_entry_safe(itr, tmp, &mhi_cntrl->lpm_chans, node) {
-		mutex_lock(&itr->mutex);
-		if (itr->mhi_dev)
-			mhi_notify(itr->mhi_dev, MHI_CB_LPM_ENTER);
-		mutex_unlock(&itr->mutex);
-	}
+	mhi_pm_notify_lpm(mhi_cntrl, MHI_CB_LPM_ENTER);
 
 	return 0;
 }
@@ -963,7 +1074,6 @@ EXPORT_SYMBOL_GPL(mhi_pm_suspend);
 
 static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 {
-	struct mhi_chan *itr, *tmp;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	enum mhi_pm_state cur_state;
 	int ret;
@@ -986,13 +1096,7 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 			return -EINVAL;
 	}
 
-	/* Notify clients about exiting LPM */
-	list_for_each_entry_safe(itr, tmp, &mhi_cntrl->lpm_chans, node) {
-		mutex_lock(&itr->mutex);
-		if (itr->mhi_dev)
-			mhi_notify(itr->mhi_dev, MHI_CB_LPM_EXIT);
-		mutex_unlock(&itr->mutex);
-	}
+	mhi_pm_notify_lpm(mhi_cntrl, MHI_CB_LPM_EXIT);
 
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3_EXIT);
