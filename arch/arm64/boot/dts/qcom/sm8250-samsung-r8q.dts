@@ -486,6 +486,12 @@
 	msi-map = <0x0 &intc 0x0 0x1000>;
 	pinctrl-0 = <&pcie2_default_state &mdm2ap_default &ap2mdm_default &ap2mdm_errfatal2_default>;
 	status = "okay";
+
+	pcie@0 {
+		/* SDX55M drops the link on ASPM L0s/L1 entry. */
+		aspm-no-l0s;
+		aspm-no-l1;
+	};
 };
 
 &pcie2_phy {
