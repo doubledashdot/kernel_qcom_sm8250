@@ -338,6 +338,7 @@ struct qcom_pcie {
 	bool drv_reclaim_failed;
 	bool drv_failed;
 	bool drv_clks_off;
+	bool drv_phy_retained;
 	bool hold_l0;
 	bool restore_l1;
 	bool use_pm_opp;
@@ -2475,61 +2476,97 @@ static bool r8q_drv_gate_clks = true;
 module_param(r8q_drv_gate_clks, bool, 0600);
 MODULE_PARM_DESC(r8q_drv_gate_clks, "Drop PCIe2 clock votes after the SDX55 DRV ACK");
 
-/*
- * Leave the reference and both TBU votes alone, as in the SM8250 DRV
- * path. Only gate host-owned clocks after all PCI noirq callbacks, and
- * restore them before any PCI resume callback can access DBI.
- */
-static bool qcom_pcie_drv_gateable(const struct clk_bulk_data *clk)
-{
-	static const char * const names[] = {
-		"pipe", "aux", "cfg", "bus_master", "bus_slave", "slave_q2a",
-	};
-	int i;
+static bool r8q_drv_gate_phy;
+module_param(r8q_drv_gate_phy, bool, 0600);
+MODULE_PARM_DESC(r8q_drv_gate_phy, "Release shared PIPE and CFG AHB votes during r8q DRV");
 
-	for (i = 0; clk->id && i < ARRAY_SIZE(names); i++)
-		if (!strcmp(clk->id, names[i]))
-			return true;
+/* Restore PIPE last. Leave the reference and both TBU clocks alone. */
+static const char * const qcom_drv_clk_names[] = {
+	"aux", "cfg", "bus_master", "bus_slave", "slave_q2a", "pipe",
+};
 
-	return false;
-}
-
-static void qcom_pcie_drv_gate(struct qcom_pcie *pcie)
+static struct clk *qcom_pcie_drv_clk(struct qcom_pcie *pcie, const char *name)
 {
 	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
 	int i;
 
-	if (!READ_ONCE(r8q_drv_gate_clks))
-		return;
+	for (i = 0; i < res->num_clks; i++)
+		if (res->clks[i].id && !strcmp(res->clks[i].id, name))
+			return res->clks[i].clk;
 
-	for (i = res->num_clks - 1; i >= 0; i--)
-		if (qcom_pcie_drv_gateable(&res->clks[i]))
-			clk_disable(res->clks[i].clk);
+	return NULL;
+}
+
+static int qcom_pcie_drv_phy_notify(struct qcom_pcie *pcie, enum phy_pcie_state event)
+{
+	union phy_notify state = { .pcie_state = event };
+	struct qcom_pcie_port *port;
+
+	/* The SDX55 is the only device on this dedicated root complex. */
+	if (!list_is_singular(&pcie->ports))
+		return -ENODEV;
+	port = list_first_entry(&pcie->ports, struct qcom_pcie_port, list);
+	if (!port->phy)
+		return -ENODEV;
+
+	return phy_notify_state(port->phy, state);
+}
+
+static int qcom_pcie_drv_gate(struct qcom_pcie *pcie)
+{
+	int i, ret;
+
+	if (!READ_ONCE(r8q_drv_gate_clks))
+		return 0;
+
+	/* Release the PHY votes while the host still holds both branches. */
+	if (READ_ONCE(r8q_drv_gate_phy)) {
+		ret = qcom_pcie_drv_phy_notify(pcie, PHY_PCIE_RETENTION_ENTER);
+		if (ret) {
+			dev_err(pcie->pci->dev, "Cannot retain modem PHY (%d)\n", ret);
+			pcie->drv_failed = true;
+			return ret;
+		}
+		pcie->drv_phy_retained = true;
+	}
+
+	for (i = ARRAY_SIZE(qcom_drv_clk_names) - 1; i >= 0; i--)
+		clk_disable(qcom_pcie_drv_clk(pcie, qcom_drv_clk_names[i]));
 	pcie->drv_clks_off = true;
+	return 0;
 }
 
 static int qcom_pcie_drv_ungate(struct qcom_pcie *pcie)
 {
-	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
 	int i, ret, err = 0;
 
 	if (!pcie->drv_clks_off)
 		return 0;
 
-	for (i = 0; i < res->num_clks; i++) {
-		if (!qcom_pcie_drv_gateable(&res->clks[i]))
-			continue;
+	for (i = 0; i < ARRAY_SIZE(qcom_drv_clk_names); i++) {
+		const char *name = qcom_drv_clk_names[i];
+		struct clk *clk = qcom_pcie_drv_clk(pcie, name);
 
-		ret = clk_enable(res->clks[i].clk);
+		ret = clk_enable(clk);
 		if (ret)
-			ret = clk_enable(res->clks[i].clk);
+			ret = clk_enable(clk);
 		if (ret) {
-			dev_err(pcie->pci->dev, "Cannot restore %s clock (%d)\n",
-				res->clks[i].id, ret);
-			pcie->drv_failed = true;
+			dev_err(pcie->pci->dev, "Cannot restore %s clock (%d)\n", name, ret);
 			err = ret;
 		}
 	}
+
+	if (pcie->drv_phy_retained) {
+		ret = qcom_pcie_drv_phy_notify(pcie, PHY_PCIE_RETENTION_EXIT);
+		if (ret) {
+			dev_err(pcie->pci->dev, "Cannot restore modem PHY clocks (%d)\n", ret);
+			err = ret;
+		} else {
+			pcie->drv_phy_retained = false;
+		}
+	}
+	if (err)
+		pcie->drv_failed = true;
 	pcie->drv_clks_off = false;
 	return err;
 }
@@ -2797,8 +2834,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 			pcie->drv_failed = true;
 			return -ENOLINK;
 		}
-		qcom_pcie_drv_gate(pcie);
-		return 0;
+		return qcom_pcie_drv_gate(pcie);
 	}
 
 	ret = dw_pcie_suspend_noirq(pcie->pci);
