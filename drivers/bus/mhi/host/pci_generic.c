@@ -20,7 +20,7 @@
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
-static bool r8q_drv_suspend = true;
+static bool r8q_drv_suspend;
 module_param(r8q_drv_suspend, bool, 0600);
 MODULE_PARM_DESC(r8q_drv_suspend, "Use MHI fast suspend and PCIe DRV on r8q");
 
@@ -1728,10 +1728,13 @@ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
 
 	dev_err(&pdev->dev, "PCI error detected, state = %u\n", state);
 
-	/* Recovery can finish before resume checks the endpoint again. */
-	if (READ_ONCE(mhi_pdev->fast_suspend) &&
+	/*
+	 * Link loss can arrive after fast resume has cleared fast_suspend.
+	 * Do not hand an r8q link back to firmware after PCI error recovery.
+	 */
+	if (mhi_pdev->r8q &&
 	    !test_and_set_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status))
-		dev_warn(&pdev->dev, "PCI error during DRV suspend, disabling further attempts\n");
+		dev_warn(&pdev->dev, "PCI error on SDX55, disabling DRV handoff\n");
 
 	set_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status);
 	if (!pdev->is_virtfn)
