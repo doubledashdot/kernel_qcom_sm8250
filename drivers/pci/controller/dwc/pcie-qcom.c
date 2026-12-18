@@ -20,12 +20,15 @@
 #include <linux/kernel.h>
 #include <linux/limits.h>
 #include <linux/init.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_pci.h>
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
 #include <linux/pci-pwrctrl.h>
+#include <linux/pci-qcom-drv.h>
+#include <linux/suspend.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/platform_device.h>
@@ -41,8 +44,10 @@
 #include "../pci-host-common.h"
 #include "pcie-designware.h"
 #include "pcie-qcom-common.h"
+#include "pcie-qcom-drv.h"
 
 /* PARF registers */
+#define PARF_CLKREQ_OVERRIDE			0x2b0
 #define PARF_SYS_CTRL				0x00
 #define PARF_PM_CTRL				0x20
 #define PARF_PCS_DEEMPH				0x34
@@ -326,6 +331,15 @@ struct qcom_pcie {
 	struct list_head ports;
 	struct gpio_desc *reset;
 	int global_irq;
+	struct pci_dev *drv_ep;
+	enum pci_bus_speed drv_speed;
+	u16 drv_tls;
+	bool drv_owned;
+	bool drv_reclaim_failed;
+	bool drv_failed;
+	bool drv_clks_off;
+	bool hold_l0;
+	bool restore_l1;
 	bool use_pm_opp;
 	struct mutex reset_lock;
 };
@@ -1977,7 +1991,13 @@ static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
 	writel_relaxed(status, pcie->parf + PARF_INT_ALL_CLEAR);
 
 	if (test_and_clear_bit(INT_ALL_LINK_DOWN, &status)) {
-		dev_dbg(dev, "Received Link down event\n");
+		if (pcie->cfg == &cfg_1_9_0 && of_machine_is_compatible("samsung,r8q") &&
+		    pci_domain_nr(pp->bridge->bus) == 2)
+			dev_warn_ratelimited(dev, "PCIe2 link down: LTSSM %#x, hold L0 %d, DRV %d\n",
+					     readl(pcie->parf + PARF_LTSSM),
+					     READ_ONCE(pcie->hold_l0), READ_ONCE(pcie->drv_owned));
+		else
+			dev_dbg(dev, "Received Link down event\n");
 
 		mutex_lock(&pcie->reset_lock);
 		qcom_pcie_enable_outbound_blocker(pcie);
@@ -2451,6 +2471,314 @@ err_pm_runtime_put:
 	return ret;
 }
 
+static bool r8q_drv_gate_clks = true;
+module_param(r8q_drv_gate_clks, bool, 0600);
+MODULE_PARM_DESC(r8q_drv_gate_clks, "Drop PCIe2 clock votes after the SDX55 DRV ACK");
+
+/*
+ * Leave the reference and both TBU votes alone, as in the SM8250 DRV
+ * path. Only gate host-owned clocks after all PCI noirq callbacks, and
+ * restore them before any PCI resume callback can access DBI.
+ */
+static bool qcom_pcie_drv_gateable(const struct clk_bulk_data *clk)
+{
+	static const char * const names[] = {
+		"pipe", "aux", "cfg", "bus_master", "bus_slave", "slave_q2a",
+	};
+	int i;
+
+	for (i = 0; clk->id && i < ARRAY_SIZE(names); i++)
+		if (!strcmp(clk->id, names[i]))
+			return true;
+
+	return false;
+}
+
+static void qcom_pcie_drv_gate(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	int i;
+
+	if (!READ_ONCE(r8q_drv_gate_clks))
+		return;
+
+	for (i = res->num_clks - 1; i >= 0; i--)
+		if (qcom_pcie_drv_gateable(&res->clks[i]))
+			clk_disable(res->clks[i].clk);
+	pcie->drv_clks_off = true;
+}
+
+static int qcom_pcie_drv_ungate(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	int i, ret, err = 0;
+
+	if (!pcie->drv_clks_off)
+		return 0;
+
+	for (i = 0; i < res->num_clks; i++) {
+		if (!qcom_pcie_drv_gateable(&res->clks[i]))
+			continue;
+
+		ret = clk_enable(res->clks[i].clk);
+		if (ret)
+			ret = clk_enable(res->clks[i].clk);
+		if (ret) {
+			dev_err(pcie->pci->dev, "Cannot restore %s clock (%d)\n",
+				res->clks[i].id, ret);
+			pcie->drv_failed = true;
+			err = ret;
+		}
+	}
+	pcie->drv_clks_off = false;
+	return err;
+}
+
+static struct platform_driver qcom_pcie_driver;
+
+static struct qcom_pcie *qcom_pcie_drv_host(struct pci_dev *pdev)
+{
+	struct device *dev = pci_find_host_bridge(pdev->bus)->dev.parent;
+
+	if (!dev || dev->driver != &qcom_pcie_driver.driver ||
+	    !of_device_is_compatible(dev->of_node, "qcom,pcie-sm8250"))
+		return NULL;
+
+	return dev_get_drvdata(dev);
+}
+
+/*
+ * The endpoint arms its parent during system suspend. Device PM ordering
+ * keeps it bound through the host's late suspend and early resume phases.
+ */
+bool qcom_pcie_drv_arm(struct pci_dev *pdev)
+{
+	struct pci_dev *port = pci_upstream_bridge(pdev);
+	struct qcom_pcie *pcie = qcom_pcie_drv_host(pdev);
+
+	if (!pcie || pcie->cfg != &cfg_1_9_0 || pcie->drv_failed ||
+	    !pcie->global_irq || !port || !pm_suspend_no_platform() ||
+	    !port->wake || !device_may_wakeup(&port->dev) ||
+	    pci_domain_nr(pdev->bus) != 2 || pdev->vendor != PCI_VENDOR_ID_QCOM ||
+	    pdev->device != 0x0306 || !of_machine_is_compatible("samsung,r8q") ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !qcom_drv_connected())
+		return false;
+
+	pcie->drv_ep = pdev;
+	return true;
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_drv_arm);
+
+bool qcom_pcie_drv_disarm(struct pci_dev *pdev, bool failed)
+{
+	struct qcom_pcie *pcie = qcom_pcie_drv_host(pdev);
+
+	if (pcie && pcie->drv_ep == pdev) {
+		pcie->drv_ep = NULL;
+		pcie->drv_failed |= failed;
+		return !pcie->drv_reclaim_failed;
+	}
+
+	return false;
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_drv_disarm);
+
+/*
+ * ASPM policy alone does not set PARF's independent L1 inhibit.
+ * Keep the modem link in L0 while changing speed and throughout s2idle
+ * when firmware has not taken ownership.
+ */
+static void qcom_pcie_release_l0(struct qcom_pcie *pcie)
+{
+	u32 val;
+
+	if (pcie->restore_l1) {
+		val = readl(pcie->parf + PARF_PM_CTRL);
+		writel(val & ~REQ_NOT_ENTR_L1, pcie->parf + PARF_PM_CTRL);
+		pcie->restore_l1 = false;
+	}
+	pcie->hold_l0 = false;
+}
+
+static int qcom_pcie_hold_l0(struct qcom_pcie *pcie)
+{
+	u32 val;
+	int ret;
+
+	if (pcie->hold_l0)
+		return 0;
+
+	val = readl(pcie->parf + PARF_PM_CTRL);
+	pcie->restore_l1 = !(val & REQ_NOT_ENTR_L1);
+	writel(val | REQ_NOT_ENTR_L1, pcie->parf + PARF_PM_CTRL);
+	ret = readl_poll_timeout(pcie->parf + PARF_LTSSM, val,
+				 FIELD_GET(PARF_LTSSM_STATE_MASK, val) == DW_PCIE_LTSSM_L0,
+				 100, 100000);
+	if (ret) {
+		qcom_pcie_release_l0(pcie);
+		dev_err_ratelimited(pcie->pci->dev, "PCIe2 failed to enter L0, LTSSM %#x\n", val);
+		return ret;
+	}
+
+	pcie->hold_l0 = true;
+	return 0;
+}
+
+static int qcom_pcie_drv_restore(struct qcom_pcie *pcie)
+{
+	struct pci_dev *ep = pcie->drv_ep;
+	struct pci_dev *port = pci_upstream_bridge(ep);
+	int ret = 0;
+	u32 val;
+
+	if (pcie->drv_owned) {
+		ret = qcom_drv_command(false);
+		if (ret)
+			ret = qcom_drv_command(false);
+		pcie->drv_reclaim_failed = !!ret;
+		pcie->drv_owned = false;
+
+		/* Release the remote CLKREQ# override before accessing PCI. */
+		val = readl(pcie->parf + PARF_CLKREQ_OVERRIDE);
+		writel(val & ~(BIT(1) | BIT(3)), pcie->parf + PARF_CLKREQ_OVERRIDE);
+	}
+
+	if (!ret && qcom_pcie_link_up(pcie->pci) &&
+	    !(readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_ALL_LINK_DOWN)) {
+		ret = qcom_pcie_hold_l0(pcie);
+		if (!ret)
+			ret = pcie_set_target_speed(port, pcie->drv_speed, true);
+		if (pcie_capability_clear_and_set_word(port, PCI_EXP_LNKCTL2,
+						       PCI_EXP_LNKCTL2_TLS, pcie->drv_tls))
+			ret = -EIO;
+		if (!pci_device_is_present(ep))
+			ret = -ENODEV;
+	} else if (!ret) {
+		ret = -ENOLINK;
+	}
+
+	qcom_pcie_release_l0(pcie);
+	enable_irq(pcie->global_irq);
+	if (ret) {
+		pcie->drv_failed = true;
+		dev_err(&ep->dev, "DRV resume failed (%d), disabling handoff\n", ret);
+	} else {
+		qcom_pcie_icc_opp_update(pcie);
+	}
+
+	return ret;
+}
+
+static int qcom_pcie_suspend_late(struct device *dev)
+{
+	const struct qcom_pcie_cfg *cfg = of_device_get_match_data(dev);
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	struct pci_dev *ep, *port;
+	u16 ctl, status, width;
+	int ret;
+
+	if (cfg != &cfg_1_9_0 || !pcie ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    !of_machine_is_compatible("samsung,r8q") ||
+	    pci_domain_nr(pcie->pci->pp.bridge->bus) != 2)
+		return 0;
+
+	if (!pcie->drv_ep) {
+		if (!qcom_pcie_link_up(pcie->pci))
+			return 0;
+		return qcom_pcie_hold_l0(pcie);
+	}
+
+	ep = pcie->drv_ep;
+	port = pci_upstream_bridge(ep);
+	if (pm_wakeup_pending())
+		return -EBUSY;
+
+	if (!qcom_drv_connected() || pci_channel_offline(ep) ||
+	    !pci_device_is_present(ep) || ep->current_state != PCI_D0 ||
+	    port->current_state != PCI_D0) {
+		pcie->drv_failed = true;
+		return -EBUSY;
+	}
+
+	/* Save before handoff so PCI PM need not read the endpoint in noirq. */
+	ret = pci_save_state(ep);
+	if (!ret)
+		ret = pci_save_state(port);
+	if (ret) {
+		pcie->drv_failed = true;
+		return ret;
+	}
+
+	pcie->drv_speed = ep->bus->cur_bus_speed;
+	if ((pcie->drv_speed != PCIE_SPEED_8_0GT && pcie->drv_speed != PCIE_SPEED_5_0GT &&
+	     pcie->drv_speed != PCIE_SPEED_2_5GT) ||
+	    pcie_capability_read_word(port, PCI_EXP_LNKSTA, &status) ||
+	    pcie_capability_read_word(port, PCI_EXP_LNKCTL2, &ctl)) {
+		pcie->drv_failed = true;
+		return -EIO;
+	}
+	width = status & PCI_EXP_LNKSTA_NLW;
+	pcie->drv_tls = ctl & PCI_EXP_LNKCTL2_TLS;
+
+	ret = qcom_pcie_hold_l0(pcie);
+	if (ret) {
+		pcie->drv_failed = true;
+		return ret;
+	}
+	disable_irq(pcie->global_irq);
+
+	ret = pcie_set_target_speed(port, PCIE_SPEED_2_5GT, true);
+	if (ret)
+		goto rollback;
+
+	if (pcie_capability_read_word(port, PCI_EXP_LNKSTA, &status) ||
+	    (status & PCI_EXP_LNKSTA_CLS) != PCI_EXP_LNKSTA_CLS_2_5GB ||
+	    (status & PCI_EXP_LNKSTA_NLW) != width ||
+	    !(status & PCI_EXP_LNKSTA_DLLLA) || !pci_device_is_present(ep) ||
+	    (readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_ALL_LINK_DOWN)) {
+		ret = -ENOLINK;
+		goto rollback;
+	}
+
+	qcom_pcie_release_l0(pcie);
+	ret = qcom_drv_command(true);
+	/* A lost ACK does not imply that firmware ignored the command. */
+	pcie->drv_owned = !ret || ret == -ETIMEDOUT;
+	if (ret)
+		goto rollback;
+
+	dev_info_ratelimited(dev, "SDX55 DRV handoff acknowledged at Gen1\n");
+	return 0;
+
+rollback:
+	pcie->drv_failed = true;
+	dev_err(dev, "SDX55 DRV suspend failed (%d), disabling handoff\n", ret);
+	qcom_pcie_drv_restore(pcie);
+	return ret;
+}
+
+static int qcom_pcie_resume_early(struct device *dev)
+{
+	const struct qcom_pcie_cfg *cfg = of_device_get_match_data(dev);
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	int ret;
+
+	if (cfg != &cfg_1_9_0 || !pcie)
+		return 0;
+	if (!pcie->drv_owned) {
+		if (pcie->hold_l0)
+			qcom_pcie_release_l0(pcie);
+		return 0;
+	}
+
+	ret = qcom_pcie_drv_restore(pcie);
+	if (!ret)
+		dev_info_ratelimited(dev, "SDX55 DRV link reclaimed\n");
+
+	return ret;
+}
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -2461,8 +2789,17 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		return 0;
 
 	pcie = dev_get_drvdata(dev);
-	if (!pcie)
+	if (!pcie || pcie->hold_l0)
 		return 0;
+	if (pcie->drv_owned) {
+		if (!qcom_drv_connected() ||
+		    (readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_ALL_LINK_DOWN)) {
+			pcie->drv_failed = true;
+			return -ENOLINK;
+		}
+		qcom_pcie_drv_gate(pcie);
+		return 0;
+	}
 
 	ret = dw_pcie_suspend_noirq(pcie->pci);
 	if (ret)
@@ -2523,8 +2860,10 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		return 0;
 
 	pcie = dev_get_drvdata(dev);
-	if (!pcie)
+	if (!pcie || pcie->hold_l0)
 		return 0;
+	if (pcie->drv_owned)
+		return qcom_pcie_drv_ungate(pcie);
 
 	if (pcie->pci->suspended) {
 		if (pcie->use_pm_opp) {
@@ -2629,6 +2968,8 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
+	.suspend_late = pm_sleep_ptr(qcom_pcie_suspend_late),
+	.resume_early = pm_sleep_ptr(qcom_pcie_resume_early),
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
 };
 
