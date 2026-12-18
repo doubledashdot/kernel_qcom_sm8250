@@ -386,7 +386,7 @@ static const struct parent_map cam_cc_parent_map_6[] = {
 };
 
 static const struct clk_parent_data cam_cc_parent_data_6[] = {
-	{ .fw_name = "bi_tcxo" },
+	{ .fw_name = "bi_tcxo_ao" },
 };
 
 static const struct freq_tbl ftbl_cam_cc_bps_clk_src[] = {
