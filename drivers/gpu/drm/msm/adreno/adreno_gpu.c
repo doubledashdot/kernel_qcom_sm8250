@@ -39,6 +39,7 @@ module_param(r8q_zap_dyn, bool, 0600);
 static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 		u32 pasid)
 {
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	struct device *dev = &gpu->pdev->dev;
 	const struct firmware *fw;
 	const char *signed_fwname = NULL;
@@ -93,6 +94,10 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 	 * table.
 	 */
 	of_property_read_string_index(np, "firmware-name", 0, &signed_fwname);
+	/* APNHLOS becomes available after the initial GPU probe on r8q. */
+	if (adreno_gpu->r8q_use_stock_zap)
+		signed_fwname = "qcom/sm8250/Samsung/r8q/a650_zap.mdt";
+
 	if (signed_fwname) {
 		fwname = signed_fwname;
 		ret = request_firmware_direct(&fw, fwname, gpu->dev->dev);
@@ -167,6 +172,8 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 	if (signed_fwname || (to_adreno_gpu(gpu)->fwloc == FW_LOCATION_LEGACY)) {
 		ret = qcom_mdt_load(dev, fw, fwname, pasid,
 				mem_region, mem_phys, mem_size, NULL);
+		if (ret == -EINVAL && r8q_zap_dyn && of_machine_is_compatible("samsung,r8q"))
+			adreno_gpu->r8q_use_stock_zap = true;
 	} else {
 		char *newname;
 
