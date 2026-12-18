@@ -651,8 +651,11 @@
 	};
 
 	cam_af_tele: focus@f {
-		compatible = "asahi-kasei,ak7375";
+		compatible = "dongwoon,dw9825a";
 		reg = <0x0f>;
+
+		nvmem-cells = <&hi847_af_cal>;
+		nvmem-cell-names = "samsung,af-calibration";
 
 		vdd-supply = <&vreg_l10a_2p8>;	/* stock cam_vaf */
 		vio-supply = <&vreg_l7c_1p8>;	/* stock cam_vio */
@@ -670,6 +673,23 @@
 			#size-cells = <1>;
 
 			imx555_af_cal: calibration@2110 {
+				reg = <0x2110 0x30>;
+			};
+		};
+	};
+
+	eeprom@55 {
+		compatible = "atmel,24c128";
+		reg = <0x55>;
+		vcc-supply = <&vreg_l7c_1p8>;
+		read-only;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			hi847_af_cal: calibration@2110 {
 				reg = <0x2110 0x30>;
 			};
 		};
