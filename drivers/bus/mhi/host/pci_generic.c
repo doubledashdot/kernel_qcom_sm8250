@@ -14,10 +14,15 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pci.h>
+#include <linux/pci-qcom-drv.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
+
+static bool r8q_drv_suspend;
+module_param(r8q_drv_suspend, bool, 0600);
+MODULE_PARM_DESC(r8q_drv_suspend, "Use MHI fast suspend and PCIe DRV on r8q");
 
 #define MHI_PCI_DEFAULT_BAR_NUM 0
 
@@ -1170,6 +1175,7 @@ enum mhi_pci_device_status {
 	MHI_PCI_DEV_STARTED,
 	MHI_PCI_DEV_SUSPENDED,
 	MHI_PCI_DEV_IN_ERR,
+	MHI_PCI_DEV_DRV_FAILED,
 };
 
 struct mhi_pci_device {
@@ -1179,6 +1185,9 @@ struct mhi_pci_device {
 	struct wakeup_source *recovery_ws;
 	struct timer_list health_check_timer;
 	unsigned long status;
+	enum mhi_state saved_state;
+	bool fast_suspend;
+	bool r8q;
 	bool no_m3;
 	bool reset_on_remove;
 };
@@ -1482,8 +1491,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (info == &mhi_foxconn_sdx55_info && of_machine_is_compatible("samsung,r8q")) {
 		info = &mhi_r8q_sdx55_info;
 		/*
-		 * Mainline pcie2 has no sideband wake / esoc power sequencer
-		 * for external SDX55M; D3/M3/ASPM L1 transitions drop the
+		 * PCIe2 has a WAKE# IRQ but no eSOC power sequencer for the
+		 * external SDX55M. D3/M3/ASPM L1 transitions can drop the
 		 * link and trigger fatal AER / SoC reset during recovery.
 		 * PCI_DEV_FLAGS_NO_D3 also prevents pci_pm_suspend_noirq() from
 		 * placing the no_m3 endpoint (and root port) into D3hot during
@@ -1533,6 +1542,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->name = info->name;
 
 	mhi_pdev->no_m3 = info->no_m3;
+	mhi_pdev->r8q = info == &mhi_r8q_sdx55_info;
 
 	if (!pdev->is_virtfn)
 		mhi_pdev->reset_on_remove = info->reset_on_remove;
@@ -1718,6 +1728,14 @@ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
 
 	dev_err(&pdev->dev, "PCI error detected, state = %u\n", state);
 
+	/*
+	 * Link loss can arrive after fast resume has cleared fast_suspend.
+	 * Do not hand an r8q link back to firmware after PCI error recovery.
+	 */
+	if (mhi_pdev->r8q &&
+	    !test_and_set_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status))
+		dev_warn(&pdev->dev, "PCI error on SDX55, disabling DRV handoff\n");
+
 	set_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status);
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
@@ -1779,7 +1797,7 @@ static const struct pci_error_handlers mhi_pci_err_handler = {
 	.reset_done = mhi_pci_reset_done,
 };
 
-static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
@@ -1798,6 +1816,23 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 			mhi_cntrl->ee != MHI_EE_AMSS)
 		goto pci_suspend; /* Nothing to do at MHI level */
+
+	if (system_sleep && mhi_pdev->r8q && READ_ONCE(r8q_drv_suspend) &&
+	    !test_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status) &&
+	    !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status) &&
+	    qcom_pcie_drv_arm(pdev)) {
+		err = mhi_pm_fast_suspend(mhi_cntrl, &mhi_pdev->saved_state);
+		if (!err) {
+			WRITE_ONCE(mhi_pdev->fast_suspend, true);
+			dev_info_ratelimited(dev, "Fast suspend from M%d\n",
+					     mhi_pdev->saved_state == MHI_STATE_M0 ? 0 : 2);
+			return 0;
+		}
+
+		qcom_pcie_drv_disarm(pdev, false);
+		dev_info_ratelimited(dev, "MHI fast suspend unavailable (%d), keeping link up\n",
+				     err);
+	}
 
 	/* Transition to M3 state */
 	err = mhi_pm_suspend(mhi_cntrl);
@@ -1823,15 +1858,32 @@ abort_suspend:
 	return -EBUSY;
 }
 
+static int __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+{
+	return mhi_pci_do_suspend(dev, false);
+}
+
 static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	bool fast = READ_ONCE(mhi_pdev->fast_suspend);
 	int err;
 
 	if (!test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
 		return 0;
+
+	if (fast) {
+		bool failed = test_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status);
+		bool reclaimed = qcom_pcie_drv_disarm(pdev, failed);
+
+		WRITE_ONCE(mhi_pdev->fast_suspend, false);
+		if (failed)
+			return 0; /* PCI error recovery owns the controller. */
+		if (!reclaimed || !pci_device_is_present(pdev))
+			goto err_recovery;
+	}
 
 	if (!mhi_cntrl->no_m3) {
 		err = pci_enable_device(pdev);
@@ -1846,8 +1898,11 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 			mhi_cntrl->ee != MHI_EE_AMSS)
 		return 0; /* Nothing to do at MHI level */
 
-	/* Exit M3, transition to M0 state */
-	err = mhi_pm_resume(mhi_cntrl);
+	/* Restore the host state before restarting the health check. */
+	if (fast)
+		err = mhi_pm_fast_resume(mhi_cntrl, mhi_pdev->saved_state);
+	else
+		err = mhi_pm_resume(mhi_cntrl);
 	if (err) {
 		dev_err(&pdev->dev, "failed to resume device: %d\n", err);
 		goto err_recovery;
@@ -1863,6 +1918,8 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	return 0;
 
 err_recovery:
+	if (fast)
+		set_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status);
 	/* Do not fail to not mess up our PCI device state, the device likely
 	 * lost power (d3cold) and we simply need to reset it from the recovery
 	 * procedure, trigger the recovery asynchronously to prevent system
@@ -1874,16 +1931,31 @@ err_recovery:
 	return 0;
 }
 
-static int  __maybe_unused mhi_pci_suspend(struct device *dev)
+static int __maybe_unused mhi_pci_suspend(struct device *dev)
 {
 	int ret;
 
 	pm_runtime_disable(dev);
-	ret = mhi_pci_runtime_suspend(dev);
+	ret = mhi_pci_do_suspend(dev, true);
 	if (ret)
 		pm_runtime_enable(dev);
 
 	return ret;
+}
+
+static int __maybe_unused mhi_pci_suspend_late(struct device *dev)
+{
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+	struct mhi_controller *cntrl = &mhi_pdev->mhi_cntrl;
+
+	if (READ_ONCE(mhi_pdev->fast_suspend) &&
+	    (test_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status) ||
+	     READ_ONCE(cntrl->ee) != MHI_EE_AMSS ||
+	     READ_ONCE(cntrl->dev_state) != mhi_pdev->saved_state ||
+	     atomic_read(&cntrl->dev_wake) || atomic_read(&cntrl->pending_pkts)))
+		return -EBUSY;
+
+	return 0;
 }
 
 static int __maybe_unused mhi_pci_resume(struct device *dev)
@@ -1934,6 +2006,7 @@ static const struct dev_pm_ops mhi_pci_pm_ops = {
 	SET_RUNTIME_PM_OPS(mhi_pci_runtime_suspend, mhi_pci_runtime_resume, NULL)
 #ifdef CONFIG_PM_SLEEP
 	.suspend = mhi_pci_suspend,
+	.suspend_late = mhi_pci_suspend_late,
 	.resume = mhi_pci_resume,
 	.freeze = mhi_pci_freeze,
 	.thaw = mhi_pci_restore,
