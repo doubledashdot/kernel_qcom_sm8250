@@ -27,6 +27,7 @@
 #include <linux/videodev2.h>
 
 #include <media/v4l2-cci.h>
+#include <media/v4l2-common.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
@@ -51,6 +52,11 @@ module_param_named(sensor_version, imx555_sensor_version, int, 0644);
 MODULE_PARM_DESC(sensor_version,
 		 "Override sensor revision (0 = auto, 21, 32, 33 or 48)");
 
+static bool imx555_binned_only;
+module_param_named(binned_only, imx555_binned_only, bool, 0644);
+MODULE_PARM_DESC(binned_only,
+		 "Offer only binned sizes (change before camera discovery)");
+
 static const char *const imx555_supply_names[] = {
 	"avdd",	/* 2.8 V analog (board fixed LDO via GPIO32 on r8q) */
 	"dvdd",	/* 1.1 V digital core (PM8150L LDO2 on r8q) */
@@ -69,6 +75,9 @@ struct imx555_mode {
 	u32 num_regs;
 };
 
+/* Keep the binned modes together at the end of the table. */
+#define IMX555_FIRST_BINNED_MODE 2
+
 static const struct imx555_mode imx555_modes[] = {
 	{
 		.width = 4032, .height = 3024,
@@ -86,7 +95,7 @@ static const struct imx555_mode imx555_modes[] = {
 		.regs = imx555_mode_4032x2268,
 		.num_regs = ARRAY_SIZE(imx555_mode_4032x2268),
 	},
-	{
+	[IMX555_FIRST_BINNED_MODE] = {
 		/*
 		 * Binned 240 fps stock mode (blob mode 23).  The 960 fps
 		 * sibling (mode 22) was not used: its x_output_size is
@@ -108,6 +117,11 @@ static const struct imx555_mode imx555_modes[] = {
 		.num_regs = ARRAY_SIZE(imx555_mode_1008x756),
 	},
 };
+
+static unsigned int imx555_first_mode(void)
+{
+	return READ_ONCE(imx555_binned_only) ? IMX555_FIRST_BINNED_MODE : 0;
+}
 
 struct imx555 {
 	u8 revision;
@@ -365,14 +379,16 @@ static int imx555_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index >= ARRAY_SIZE(imx555_modes) ||
+	unsigned int first = imx555_first_mode();
+	const struct imx555_mode *mode;
+
+	if (fse->index >= ARRAY_SIZE(imx555_modes) - first ||
 	    fse->code != MEDIA_BUS_FMT_SGRBG10_1X10)
 		return -EINVAL;
 
-	fse->min_width = imx555_modes[fse->index].width;
-	fse->max_width = imx555_modes[fse->index].width;
-	fse->min_height = imx555_modes[fse->index].height;
-	fse->max_height = imx555_modes[fse->index].height;
+	mode = &imx555_modes[first + fse->index];
+	fse->min_width = fse->max_width = mode->width;
+	fse->min_height = fse->max_height = mode->height;
 	return 0;
 }
 
@@ -385,7 +401,7 @@ static int imx555_enum_frame_interval(struct v4l2_subdev *sd,
 	if (fie->code != MEDIA_BUS_FMT_SGRBG10_1X10)
 		return -EINVAL;
 
-	for (i = 0; i < ARRAY_SIZE(imx555_modes); i++) {
+	for (i = imx555_first_mode(); i < ARRAY_SIZE(imx555_modes); i++) {
 		const struct imx555_mode *mode = &imx555_modes[i];
 
 		if (fie->width != mode->width || fie->height != mode->height)
@@ -454,20 +470,11 @@ static int imx555_set_frame_interval(struct v4l2_subdev *sd,
 
 static const struct imx555_mode *imx555_find_mode(u32 width, u32 height)
 {
-	const struct imx555_mode *best = &imx555_modes[0];
-	u32 best_diff = U32_MAX;
-	unsigned int i;
+	unsigned int first = imx555_first_mode();
 
-	for (i = 0; i < ARRAY_SIZE(imx555_modes); i++) {
-		u32 diff = abs((int)imx555_modes[i].width - (int)width) +
-			   abs((int)imx555_modes[i].height - (int)height);
-
-		if (diff < best_diff) {
-			best_diff = diff;
-			best = &imx555_modes[i];
-		}
-	}
-	return best;
+	return v4l2_find_nearest_size(imx555_modes + first,
+				      ARRAY_SIZE(imx555_modes) - first,
+				      width, height, width, height);
 }
 
 static int imx555_set_format(struct v4l2_subdev *sd,
@@ -504,10 +511,11 @@ static int imx555_set_format(struct v4l2_subdev *sd,
 static int imx555_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
+	const struct imx555_mode *mode = &imx555_modes[imx555_first_mode()];
 	struct v4l2_subdev_format format = {
 		.format = {
-			.width = imx555_modes[0].width,
-			.height = imx555_modes[0].height,
+			.width = mode->width,
+			.height = mode->height,
 		},
 	};
 
@@ -660,7 +668,7 @@ static int imx555_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	sensor->dev = &client->dev;
-	sensor->mode = &imx555_modes[0];
+	sensor->mode = &imx555_modes[imx555_first_mode()];
 
 	ret = imx555_parse_hw_config(sensor);
 	if (ret)
