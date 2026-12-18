@@ -830,6 +830,8 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 	if (cc_stat == CCSTAT_DFP &&
 	    (!host_sdp || (pd1 & PD_STATUS1_DATAROLE) || usbc->dp_svid)) {
 		bool ext_vbus = !!(bc & BC_STATUS_VBUSDET) || usbc->pd_active;
+		bool device = ext_vbus && !(pd1 & PD_STATUS1_DATAROLE) &&
+			      !usbc->dp_svid;
 
 		if (ext_vbus) {
 			usbc->vbus_suppressed = true;
@@ -840,9 +842,11 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 		ret = max77705_usbc_switch_to_usb(usbc);
 		if (ret)
 			dev_err(usbc->dev, "cannot set the USB switch: %d\n", ret);
-		max77705_usbc_set_role(usbc, USB_ROLE_HOST);
+		max77705_usbc_set_role(usbc,
+				       device ? USB_ROLE_DEVICE : USB_ROLE_HOST);
 		if (usbc->port) {
-			typec_set_data_role(usbc->port, TYPEC_HOST);
+			typec_set_data_role(usbc->port,
+					    device ? TYPEC_DEVICE : TYPEC_HOST);
 			typec_set_pwr_role(usbc->port,
 					   ext_vbus ? TYPEC_SINK : TYPEC_SOURCE);
 		}
@@ -972,10 +976,13 @@ static void max77705_usbc_host_poll_work(struct work_struct *work)
 			       (cc_stat == CCSTAT_UFP &&
 				((bc & BC_STATUS_VBUSDET) || (pd1 & BIT(6))));
 
-		/* BC1.2 detection can finish after the initial role decision. */
-		if (host_sdp && usbc->last_role == USB_ROLE_HOST &&
+		if (usbc->last_role == USB_ROLE_HOST &&
 		    (cc_stat == CCSTAT_DFP || cc_stat == CCSTAT_UFP) &&
-		    !(pd1 & PD_STATUS1_DATAROLE) && !usbc->dp_svid)
+		    !(pd1 & PD_STATUS1_DATAROLE) && !usbc->dp_svid &&
+		    (host_sdp || (bc & BC_STATUS_VBUSDET) || usbc->pd_active))
+			queue_work(usbc->wq, &usbc->attach_work);
+		if (usbc->dp_svid && usbc->last_role == USB_ROLE_DEVICE &&
+		    cc_stat == CCSTAT_DFP)
 			queue_work(usbc->wq, &usbc->attach_work);
 
 		if (cc_stat == CCSTAT_DFP && (bc & BC_STATUS_VBUSDET)) {
@@ -1002,7 +1009,8 @@ static void max77705_usbc_host_poll_work(struct work_struct *work)
 			}
 		} else if (!host_sdp && usbc->pd_active &&
 			   !(pd1 & PD_STATUS1_DATAROLE) &&
-			   !usbc->dr_swap_tried && !usbc->dp_svid &&
+			   !usbc->dr_swap_tried &&
+			   (usbc->dp_svid || usbc->force_dp_pin) &&
 			   usbc->pd_active_jiffies &&
 			   time_after(jiffies, usbc->pd_active_jiffies + msecs_to_jiffies(600))) {
 			u8 mode = SWAP_REQ_DR_SWAP;
