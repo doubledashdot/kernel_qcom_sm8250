@@ -2801,19 +2801,27 @@ static int qcom_pcie_resume_early(struct device *dev)
 	struct qcom_pcie *pcie = dev_get_drvdata(dev);
 	int ret;
 
-	if (cfg != &cfg_1_9_0 || !pcie)
+	if (cfg != &cfg_1_9_0 || !pcie || !pcie->drv_owned)
 		return 0;
-	if (!pcie->drv_owned) {
-		if (pcie->hold_l0)
-			qcom_pcie_release_l0(pcie);
-		return 0;
-	}
 
 	ret = qcom_pcie_drv_restore(pcie);
 	if (!ret)
 		dev_info_ratelimited(dev, "SDX55 DRV link reclaimed\n");
 
 	return ret;
+}
+
+static void qcom_pcie_complete(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	/*
+	 * Without DRV the r8q modem stays in D0. Keep the PARF L1
+	 * inhibit until the endpoint and its MHI clients have resumed,
+	 * including when a suspend attempt is aborted.
+	 */
+	if (of_device_get_match_data(dev) == &cfg_1_9_0 && pcie && pcie->hold_l0)
+		qcom_pcie_release_l0(pcie);
 }
 
 static int qcom_pcie_suspend_noirq(struct device *dev)
@@ -3004,6 +3012,7 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
+	.complete = pm_sleep_ptr(qcom_pcie_complete),
 	.suspend_late = pm_sleep_ptr(qcom_pcie_suspend_late),
 	.resume_early = pm_sleep_ptr(qcom_pcie_resume_early),
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
