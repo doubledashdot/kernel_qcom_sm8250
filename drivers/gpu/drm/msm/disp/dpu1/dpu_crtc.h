@@ -17,7 +17,7 @@
 #define DPU_CRTC_NAME_SIZE	12
 
 /* define the maximum number of in-flight frame events */
-#define DPU_CRTC_FRAME_EVENT_SIZE	4
+#define DPU_CRTC_FRAME_EVENT_SIZE	16
 
 /**
  * enum dpu_crtc_client_type: crtc client type
@@ -172,6 +172,7 @@ struct dpu_crtc {
 	struct list_head ad_active;
 
 	atomic_t frame_pending;
+	atomic_t frame_event_coalesced;
 	struct dpu_crtc_frame_event frame_events[DPU_CRTC_FRAME_EVENT_SIZE];
 	struct list_head frame_event_list;
 	spinlock_t spin_lock;
