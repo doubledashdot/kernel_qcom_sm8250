@@ -217,7 +217,7 @@ static int announce_servers(struct sockaddr_qrtr *sq)
 {
 	struct qrtr_server *srv;
 	struct qrtr_node *node;
-	unsigned long index;
+	unsigned long index, node_idx;
 	int ret;
 
 	node = node_get(qrtr_ns.local_node);
@@ -233,6 +233,18 @@ static int announce_servers(struct sockaddr_qrtr *sq)
 
 			pr_err("failed to announce new service\n");
 			return ret;
+		}
+	}
+
+	xa_for_each(&nodes, node_idx, node) {
+		if (node->id == qrtr_ns.local_node || node->id == sq->sq_node ||
+		    !qrtr_nodes_forward(node->id, sq->sq_node))
+			continue;
+
+		xa_for_each(&node->servers, index, srv) {
+			ret = service_announce_new(sq, srv);
+			if (ret < 0 && ret != -ENODEV)
+				return ret;
 		}
 	}
 	return 0;
