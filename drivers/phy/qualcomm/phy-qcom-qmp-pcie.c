@@ -4719,6 +4719,23 @@ static const struct qmp_phy_cfg sm8250_qmp_gen3x1_pciephy_cfg = {
 	.phy_status		= PHYSTATUS,
 };
 
+/* The r8q modem link uses different PI correction on each lane. */
+static const struct qmp_phy_init_tbl r8q_modem_tx_tbl[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_LANE_MODE_1, 0x75),
+	QMP_PHY_INIT_CFG_LANE(QSERDES_V4_TX_PI_QEC_CTRL, 0x02, 1),
+};
+
+static const struct qmp_phy_init_tbl r8q_modem_rx_tbl[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH, 0x3f),
+};
+
+static const struct qmp_phy_cfg_tbls r8q_modem_tbls = {
+	.tx = r8q_modem_tx_tbl,
+	.tx_num = ARRAY_SIZE(r8q_modem_tx_tbl),
+	.rx = r8q_modem_rx_tbl,
+	.rx_num = ARRAY_SIZE(r8q_modem_rx_tbl),
+};
+
 static const struct qmp_phy_cfg sm8250_qmp_gen3x2_pciephy_cfg = {
 	.lanes			= 2,
 
@@ -5829,6 +5846,11 @@ static int qmp_pcie_power_on(struct phy *phy)
 
 	qmp_pcie_init_registers(qmp, &cfg->tbls);
 	qmp_pcie_init_registers(qmp, mode_tbls);
+
+	if (qmp->mode == PHY_MODE_PCIE_RC &&
+	    of_device_is_compatible(qmp->dev->of_node, "qcom,sm8250-qmp-modem-pcie-phy") &&
+	    of_machine_is_compatible("samsung,r8q"))
+		qmp_pcie_init_registers(qmp, &r8q_modem_tbls);
 
 skip_tbls_init:
 	ret = clk_bulk_prepare_enable(qmp->num_pipe_clks, qmp->pipe_clks);
