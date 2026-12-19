@@ -1584,6 +1584,10 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->cntrl_dev = &pdev->dev;
 	mhi_cntrl->iova_start = 0;
 	mhi_cntrl->iova_stop = (dma_addr_t)DMA_BIT_MASK(dma_data_width);
+	if (info == &mhi_r8q_sdx55_info) {
+		/* 1 GiB DDR window: SDX55 maps voice mailbox only inside it. */
+		mhi_cntrl->iova_stop = 0x3fffffff;
+	}
 	mhi_cntrl->fw_image = info->fw;
 	mhi_cntrl->edl_image = info->edl;
 	mhi_cntrl->no_m3 = info->no_m3;
@@ -1612,6 +1616,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 
 	err = mhi_pci_claim(mhi_cntrl, info->bar_num, DMA_BIT_MASK(dma_data_width));
+	if (!err && info == &mhi_r8q_sdx55_info)
+		err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(30));
 	if (err)
 		return err;
 
