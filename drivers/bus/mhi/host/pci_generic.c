@@ -1183,6 +1183,7 @@ struct mhi_pci_device {
 	struct pci_saved_state *pci_state;
 	struct delayed_work recovery_work;
 	struct wakeup_source *recovery_ws;
+	struct wakeup_source *boot_ws;
 	struct timer_list health_check_timer;
 	unsigned long status;
 	enum mhi_state saved_state;
@@ -1209,8 +1210,8 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 			      enum mhi_callback cb)
 {
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
 
-	/* Nothing to do for now */
 	switch (cb) {
 	case MHI_CB_FATAL_ERROR:
 	case MHI_CB_SYS_ERROR:
@@ -1219,6 +1220,8 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 		break;
 	case MHI_CB_EE_MISSION_MODE:
 		pm_runtime_allow(&pdev->dev);
+		if (mhi_pdev->boot_ws)
+			__pm_relax(mhi_pdev->boot_ws);
 		break;
 	default:
 		break;
@@ -1348,6 +1351,29 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
 	pm_runtime_put(mhi_cntrl->cntrl_dev);
 }
 
+static int mhi_pci_restart(struct mhi_pci_device *mhi_pdev)
+{
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	int ret;
+
+	if (!mhi_pdev->no_m3)
+		return mhi_sync_power_up(mhi_cntrl);
+
+	/*
+	 * On r8q the recovery worker can finish before userspace has
+	 * loaded the modem firmware. Keep suspend blocked until mission
+	 * mode, but bound the wait in case the modem never responds.
+	 */
+	if (mhi_pdev->boot_ws)
+		__pm_wakeup_event(mhi_pdev->boot_ws, mhi_cntrl->ready_timeout_ms);
+
+	ret = mhi_async_power_up(mhi_cntrl);
+	if (ret && mhi_pdev->boot_ws)
+		__pm_relax(mhi_pdev->boot_ws);
+
+	return ret;
+}
+
 static void mhi_pci_recovery_work(struct work_struct *work)
 {
 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
@@ -1397,8 +1423,7 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (err)
 		goto err_try_reset;
 
-	err = mhi_pdev->no_m3 ? mhi_async_power_up(mhi_cntrl) :
-				mhi_sync_power_up(mhi_cntrl);
+	err = mhi_pci_restart(mhi_pdev);
 	if (err)
 		goto err_unprepare;
 
@@ -1581,6 +1606,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_pdev->recovery_ws = wakeup_source_register(&pdev->dev,
 						       dev_name(&pdev->dev));
 
+	if (mhi_pdev->r8q)
+		mhi_pdev->boot_ws = wakeup_source_register(&pdev->dev, "sdx55-boot");
+
 	/* MHI bus does not power up the controller by default */
 	err = mhi_prepare_for_power_up(mhi_cntrl);
 	if (err) {
@@ -1614,6 +1642,7 @@ err_unprepare:
 	mhi_unprepare_after_power_down(mhi_cntrl);
 err_unregister:
 	mhi_unregister_controller(mhi_cntrl);
+	wakeup_source_unregister(mhi_pdev->boot_ws);
 	wakeup_source_unregister(mhi_pdev->recovery_ws);
 	mhi_pdev->recovery_ws = NULL;
 
@@ -1647,6 +1676,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 		mhi_soc_reset(mhi_cntrl);
 
 	mhi_unregister_controller(mhi_cntrl);
+	wakeup_source_unregister(mhi_pdev->boot_ws);
 }
 
 static void mhi_pci_shutdown(struct pci_dev *pdev)
@@ -1707,8 +1737,7 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
 		return;
 	}
 
-	err = mhi_pdev->no_m3 ? mhi_async_power_up(mhi_cntrl) :
-				mhi_sync_power_up(mhi_cntrl);
+	err = mhi_pci_restart(mhi_pdev);
 	if (err) {
 		dev_err(&pdev->dev, "failed to power up MHI controller\n");
 		mhi_unprepare_after_power_down(mhi_cntrl);
