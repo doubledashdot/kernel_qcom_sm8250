@@ -103,6 +103,21 @@ struct mhi_pci_dev_info {
 		.doorbell_mode_switch = false,		\
 	}
 
+#define MHI_CHANNEL_CONFIG_OFFLOAD_DL(ch_num, ch_name, el_count, ev_ring) \
+	{						\
+		.num = ch_num,				\
+		.name = ch_name,			\
+		.num_elements = el_count,		\
+		.event_ring = ev_ring,			\
+		.dir = DMA_FROM_DEVICE,			\
+		.ee_mask = BIT(MHI_EE_AMSS),		\
+		.pollcfg = 0,				\
+		.doorbell = MHI_DB_BRST_DISABLE,	\
+		.lpm_notify = false,			\
+		.offload_channel = true,		\
+		.doorbell_mode_switch = false,		\
+	}
+
 #define MHI_EVENT_CONFIG_CTRL(ev_ring, el_count) \
 	{					\
 		.num_elements = el_count,	\
@@ -443,6 +458,10 @@ static const struct mhi_channel_config mhi_r8q_sdx55_channels[] = {
 	MHI_CHANNEL_CONFIG_DL(33, "DUN", 64, 0),
 	MHI_CHANNEL_CONFIG_UL_FP(34, "FIREHOSE", 32, 0),
 	MHI_CHANNEL_CONFIG_DL_FP(35, "FIREHOSE", 32, 0),
+	MHI_CHANNEL_CONFIG_OFFLOAD_DL(50, "ADSP_0", 64, 4),
+	MHI_CHANNEL_CONFIG_OFFLOAD_DL(51, "ADSP_1", 64, 4),
+	MHI_CHANNEL_CONFIG_OFFLOAD_DL(70, "ADSP_2", 64, 4),
+	MHI_CHANNEL_CONFIG_OFFLOAD_DL(71, "ADSP_3", 64, 4),
 	{
 		.num = 80,
 		.name = "AUDIO_VOICE_0",
@@ -459,7 +478,18 @@ static struct mhi_event_config mhi_r8q_sdx55_events[] = {
 	MHI_EVENT_CONFIG_CTRL(0, 256),
 	MHI_EVENT_CONFIG_DATA(1, 256),
 	MHI_EVENT_CONFIG_HW_DATA(2, 1024, 100),
-	MHI_EVENT_CONFIG_HW_DATA(3, 2048, 101)
+	MHI_EVENT_CONFIG_HW_DATA(3, 2048, 101),
+	{
+		.num_elements = 256,
+		.irq_moderation_ms = 0,
+		.irq = 4 + 1,
+		.priority = 1,
+		.mode = MHI_DB_BRST_DISABLE,
+		.data_type = MHI_ER_DATA,
+		.hardware_event = false,
+		.client_managed = false,
+		.offload_channel = true,
+	},
 };
 
 static const struct mhi_controller_config modem_r8q_sdx55_config = {

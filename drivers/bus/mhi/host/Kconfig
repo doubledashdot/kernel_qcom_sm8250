@@ -21,6 +21,13 @@ config MHI_BUS_DEBUG
 	  reading and/or modifying some values within the MHI controller
 	  for debug and test purposes.
 
+config MHI_BUS_SATELLITE
+	tristate "MHI satellite (share channels with a remote subsystem)"
+	depends on MHI_BUS && RPMSG
+	help
+	  Proxy MHI control operations for a remote subsystem (e.g. ADSP)
+	  driving its own channels to a PCIe modem, for call audio.
+
 config MHI_BUS_PCI_GENERIC
 	tristate "MHI PCI controller driver"
 	depends on MHI_BUS

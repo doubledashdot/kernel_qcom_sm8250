@@ -805,4 +805,28 @@ bool mhi_queue_is_full(struct mhi_device *mhi_dev, enum dma_data_direction dir);
  */
 int mhi_get_channel_doorbell_offset(struct mhi_controller *mhi_cntrl, u32 *chdb_offset);
 
+/**
+ * mhi_device_configure - configure MHI channel/event contexts
+ * @mhi_dev: Device associated with the channels
+ * @dir: Direction of the channel to configure
+ * @buf: Configuration data array
+ * @elements: Number of configuration elements
+ */
+int mhi_device_configure(struct mhi_device *mhi_dev,
+			 enum dma_data_direction dir,
+			 struct mhi_buf *buf,
+			 int elements);
+
+/**
+ * mhi_get_channel_info - return public channel ids for an MHI device
+ * @mhi_dev: Device associated with the channels
+ * @ul_chan: Filled with uplink channel id, if present
+ * @dl_chan: Filled with downlink channel id, if present
+ * @ul_er: Filled with uplink event ring id, if present
+ * @dl_er: Filled with downlink event ring id, if present
+ */
+void mhi_get_channel_info(struct mhi_device *mhi_dev,
+			  u32 *ul_chan, u32 *dl_chan,
+			  u32 *ul_er, u32 *dl_er);
+
 #endif /* _MHI_H_ */
