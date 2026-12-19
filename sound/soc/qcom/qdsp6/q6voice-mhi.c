@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
+#include <linux/gfp.h>
+#include <linux/mm.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/scatterlist.h>
+#include <linux/workqueue.h>
 #include "q6voice-mhi.h"
 
 #define VSS_SET_MAILBOX_CONFIG	0x0001333b
@@ -32,6 +35,8 @@ static void *mailbox;
 static bool mapped;
 static bool configured;
 static bool voted;
+static void voice_configure_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(voice_configure_work, voice_configure_work_fn);
 
 bool q6voice_mhi_response(const struct apr_resp_pkt *pkt)
 {
@@ -67,6 +72,7 @@ static void voice_unmap(void)
 
 static void voice_release(void *data)
 {
+	cancel_delayed_work_sync(&voice_configure_work);
 	mutex_lock(&voice_lock);
 	voice_unmap();
 	sg_free_table(&table);
@@ -77,7 +83,14 @@ static void voice_release(void *data)
 
 static int voice_alloc(struct device *dev)
 {
+	struct page *dummy;
 	int ret;
+
+	/* Dummy at top IOVA: a 4 GiB end overflows into SMMU-context bits. */
+	dummy = alloc_page(GFP_KERNEL);
+	if (dummy)
+		dma_map_resource(dev, page_to_phys(dummy), PAGE_SIZE,
+				 DMA_BIDIRECTIONAL, 0);
 
 	mailbox = dma_alloc_attrs(dev, VOICE_SIZE, &dsp_addr, GFP_KERNEL,
 				  DMA_ATTR_FORCE_CONTIGUOUS);
@@ -146,6 +159,41 @@ static int voice_configure(struct device *dev)
 	return status;
 }
 
+/* Modem asks ADSP for mailbox at call start; retry until both are up. */
+static void voice_configure_work_fn(struct work_struct *work)
+{
+	int ret = 0;
+
+	mutex_lock(&voice_lock);
+	if (modem && owner && !configured) {
+		ret = voice_configure(owner);
+		if (!ret)
+			configured = true;
+	}
+	mutex_unlock(&voice_lock);
+
+	if (ret)
+		schedule_delayed_work(&voice_configure_work, HZ);
+}
+
+int q6voice_mhi_register(struct device *dev)
+{
+	int ret = 0;
+
+	if (!of_property_read_bool(dev->of_node, "qcom,voice-mhi"))
+		return 0;
+
+	mutex_lock(&voice_lock);
+	if (!owner) {
+		ret = voice_alloc(dev);
+		if (!ret)
+			schedule_delayed_work(&voice_configure_work, 0);
+	}
+	mutex_unlock(&voice_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6voice_mhi_register);
+
 int q6voice_mhi_get(struct device *dev)
 {
 	int ret = 0;
@@ -203,6 +251,8 @@ static int voice_probe(struct mhi_device *mdev, const struct mhi_device_id *id)
 	if (modem)
 		return -EBUSY;
 	modem = mdev;
+	if (owner && !configured)
+		schedule_delayed_work(&voice_configure_work, 0);
 	return 0;
 }
 

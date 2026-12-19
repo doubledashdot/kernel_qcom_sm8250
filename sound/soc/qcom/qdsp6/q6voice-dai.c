@@ -9,6 +9,7 @@
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6voice.h>
 #include "q6voice.h"
+#include "q6voice-mhi.h"
 
 #define DRV_NAME	"q6voice-dai"
 
@@ -1328,6 +1329,8 @@ static int q6voice_dai_probe(struct platform_device *pdev)
 	v = q6voice_create(dev, cvd_v2_3);
 	if (IS_ERR(v))
 		return PTR_ERR(v);
+
+	q6voice_mhi_register(dev);
 
 	dev_set_drvdata(dev, v);
 
