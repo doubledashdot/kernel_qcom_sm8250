@@ -483,6 +483,7 @@
 };
 
 &pcie2 {
+	eq-presets-8gts = /bits/ 16 <0x5555 0x5555>;
 	msi-map = <0x0 &intc 0x0 0x1000>;
 	pinctrl-0 = <&pcie2_default_state &mdm2ap_default &ap2mdm_default &ap2mdm_errfatal2_default>;
 	status = "okay";
