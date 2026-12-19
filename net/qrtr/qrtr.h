@@ -19,6 +19,8 @@ struct sk_buff;
  */
 struct qrtr_endpoint {
 	int (*xmit)(struct qrtr_endpoint *ep, struct sk_buff *skb);
+	/* Forwarding happens between endpoints with different net ids. */
+	unsigned int net_id;
 	/* private: not for endpoint use */
 	struct qrtr_node *node;
 };
@@ -28,6 +30,8 @@ int qrtr_endpoint_register(struct qrtr_endpoint *ep, unsigned int nid);
 void qrtr_endpoint_unregister(struct qrtr_endpoint *ep);
 
 void qrtr_endpoint_hello(struct qrtr_endpoint *ep);
+
+bool qrtr_nodes_forward(unsigned int from, unsigned int to);
 
 int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len);
 

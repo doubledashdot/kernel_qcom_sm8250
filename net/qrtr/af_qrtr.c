@@ -82,7 +82,13 @@ struct qrtr_cb {
 
 	u8 type;
 	u8 confirm_rx;
+
+	u8 fwd_bcast;
+	u32 fwd_src_net;
+	u32 fwd_ep_nid;
 };
+
+#define QRTR_TYPE_NAME_BCAST	8
 
 #define QRTR_HDR_MAX_SIZE max_t(size_t, sizeof(struct qrtr_hdr_v1), \
 					sizeof(struct qrtr_hdr_v2))
@@ -167,6 +173,11 @@ static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			      struct sockaddr_qrtr *to);
 static struct qrtr_sock *qrtr_port_lookup(int port);
 static void qrtr_port_put(struct qrtr_sock *ipc);
+static struct qrtr_node *qrtr_node_lookup(unsigned int nid);
+
+static struct sk_buff_head qrtr_fwd_queue;
+static void qrtr_fwd_work_fn(struct work_struct *work);
+static DECLARE_WORK(qrtr_fwd_work, qrtr_fwd_work_fn);
 
 /* Release node resources and free the node.
  *
@@ -443,6 +454,123 @@ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
 	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
 }
 
+static unsigned int qrtr_node_net_id(struct qrtr_node *node)
+{
+	unsigned int net_id;
+
+	mutex_lock(&node->ep_lock);
+	net_id = node->ep ? node->ep->net_id : 0;
+	mutex_unlock(&node->ep_lock);
+
+	return net_id;
+}
+
+/**
+ * qrtr_nodes_forward() - check if packets get forwarded between two nodes
+ * @from: node id of the sender
+ * @to: node id of the receiver
+ *
+ * Return: true if both nodes are remote and behind endpoints of different
+ * networks
+ */
+bool qrtr_nodes_forward(unsigned int from, unsigned int to)
+{
+	struct qrtr_node *a, *b;
+	bool ret = false;
+
+	if (from == qrtr_local_nid || to == qrtr_local_nid)
+		return false;
+
+	a = qrtr_node_lookup(from);
+	b = qrtr_node_lookup(to);
+	if (a && b && a != b)
+		ret = qrtr_node_net_id(a) != qrtr_node_net_id(b);
+	qrtr_node_release(a);
+	qrtr_node_release(b);
+
+	return ret;
+}
+
+static void qrtr_fwd_xmit(struct qrtr_node *node, struct sk_buff *skb)
+{
+	struct qrtr_cb *cb = (struct qrtr_cb *)skb->cb;
+	struct qrtr_hdr_v1 *hdr;
+	size_t len = skb->len;
+
+	hdr = skb_push(skb, sizeof(*hdr));
+	hdr->version = cpu_to_le32(QRTR_PROTO_VER_1);
+	hdr->type = cpu_to_le32(cb->type);
+	hdr->src_node_id = cpu_to_le32(cb->src_node);
+	hdr->src_port_id = cpu_to_le32(cb->src_port);
+	/* RESUME_TX targets one sender (SDX55 has two nodes); keep dst. */
+	if (cb->dst_port == QRTR_PORT_CTRL && cb->type != QRTR_TYPE_RESUME_TX)
+		hdr->dst_node_id = cpu_to_le32(node->nid);
+	else
+		hdr->dst_node_id = cpu_to_le32(cb->dst_node);
+	hdr->dst_port_id = cpu_to_le32(cb->dst_port);
+	hdr->size = cpu_to_le32(len);
+	hdr->confirm_rx = cpu_to_le32(!!cb->confirm_rx);
+
+	if (skb_put_padto(skb, ALIGN(len, 4) + sizeof(*hdr)))
+		return;
+
+	mutex_lock(&node->ep_lock);
+	if (node->ep)
+		node->ep->xmit(node->ep, skb);
+	else
+		kfree_skb(skb);
+	mutex_unlock(&node->ep_lock);
+}
+
+static void qrtr_fwd_work_fn(struct work_struct *work)
+{
+	struct qrtr_node *node, *dst;
+	struct sk_buff *skb, *skbn;
+	struct qrtr_cb *cb;
+
+	while ((skb = skb_dequeue(&qrtr_fwd_queue))) {
+		cb = (struct qrtr_cb *)skb->cb;
+
+		if (!cb->fwd_bcast) {
+			dst = qrtr_node_lookup(cb->dst_node);
+			if (dst && dst->nid != cb->fwd_ep_nid &&
+			    qrtr_node_net_id(dst) != cb->fwd_src_net)
+				qrtr_fwd_xmit(dst, skb);
+			else
+				kfree_skb(skb);
+			qrtr_node_release(dst);
+			continue;
+		}
+
+		mutex_lock(&qrtr_node_lock);
+		list_for_each_entry(node, &qrtr_all_nodes, item) {
+			if (node->nid == cb->fwd_ep_nid || node->nid == cb->src_node ||
+			    node->nid == QRTR_EP_NID_AUTO)
+				continue;
+			if (qrtr_node_net_id(node) == cb->fwd_src_net)
+				continue;
+
+			skbn = skb_copy(skb, GFP_KERNEL);
+			if (skbn)
+				qrtr_fwd_xmit(node, skbn);
+		}
+		mutex_unlock(&qrtr_node_lock);
+		kfree_skb(skb);
+	}
+}
+
+static void qrtr_fwd_queue_skb(struct qrtr_endpoint *ep, struct sk_buff *skb,
+			       bool bcast)
+{
+	struct qrtr_cb *cb = (struct qrtr_cb *)skb->cb;
+
+	cb->fwd_bcast = bcast;
+	cb->fwd_src_net = ep->net_id;
+	cb->fwd_ep_nid = ep->node->nid;
+	skb_queue_tail(&qrtr_fwd_queue, skb);
+	schedule_work(&qrtr_fwd_work);
+}
+
 /**
  * qrtr_endpoint_post() - post incoming data
  * @ep: endpoint handle
@@ -527,6 +655,16 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	    size < sizeof(struct qrtr_ctrl_pkt))
 		goto err;
 
+	/* Type 8: name-addressed data to all servers of a service (APR). */
+	if (cb->type == QRTR_TYPE_NAME_BCAST) {
+		skb_put_data(skb, data + hdrlen, size);
+		qrtr_node_assign(node, cb->src_node);
+		pr_debug("qrtr fwd: name bcast %u:%u -> svc %u inst %u len %zu\n",
+			cb->src_node, cb->src_port, cb->dst_node, cb->dst_port, size);
+		qrtr_fwd_queue_skb(ep, skb, true);
+		return 0;
+	}
+
 	if (cb->dst_port != QRTR_PORT_CTRL && cb->type != QRTR_TYPE_DATA &&
 	    cb->type != QRTR_TYPE_RESUME_TX)
 		goto err;
@@ -548,6 +686,30 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 		smp_store_release(&node->hello_rcvd, true);
 	}
 
+	if (cb->type == QRTR_TYPE_DATA && (cb->dst_node == QRTR_NODE_BCAST ||
+					    cb->dst_node == (u16)QRTR_NODE_BCAST)) {
+		cb->dst_node = QRTR_NODE_BCAST;
+		pr_debug("qrtr fwd: data bcast %u:%u -> port %u len %zu\n",
+			cb->src_node, cb->src_port, cb->dst_port, size);
+		qrtr_fwd_queue_skb(ep, skb, true);
+		return 0;
+	}
+
+	if ((cb->type == QRTR_TYPE_DATA || cb->type == QRTR_TYPE_RESUME_TX) &&
+	    cb->dst_node != qrtr_local_nid && cb->dst_node != QRTR_NODE_BCAST) {
+		qrtr_fwd_queue_skb(ep, skb, false);
+		return 0;
+	}
+
+	if (cb->dst_port == QRTR_PORT_CTRL &&
+	    (cb->type == QRTR_TYPE_NEW_SERVER || cb->type == QRTR_TYPE_DEL_SERVER ||
+	     cb->type == QRTR_TYPE_DEL_CLIENT || cb->type == QRTR_TYPE_BYE)) {
+		struct sk_buff *skbn = skb_clone(skb, GFP_ATOMIC);
+
+		if (skbn)
+			qrtr_fwd_queue_skb(ep, skbn, true);
+	}
+
 	if (cb->type == QRTR_TYPE_RESUME_TX) {
 		qrtr_tx_resume(node, skb);
 	} else {
@@ -566,6 +728,8 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	return 0;
 
 err:
+	print_hex_dump_debug("qrtr invalid: ", DUMP_PREFIX_OFFSET, 16, 4,
+		       data, min_t(size_t, len, 64), false);
 	kfree_skb(skb);
 	return -EINVAL;
 
@@ -1409,6 +1573,8 @@ static const struct net_proto_family qrtr_family = {
 static int __init qrtr_proto_init(void)
 {
 	int rc;
+
+	skb_queue_head_init(&qrtr_fwd_queue);
 
 	rc = proto_register(&qrtr_proto, 1);
 	if (rc)
