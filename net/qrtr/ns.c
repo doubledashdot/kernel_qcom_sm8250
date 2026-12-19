@@ -5,6 +5,7 @@
  * Copyright (c) 2020, Linaro Ltd.
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/qrtr.h>
 #include <linux/workqueue.h>
@@ -212,6 +213,22 @@ static void lookup_notify(struct sockaddr_qrtr *to, struct qrtr_server *srv,
 		pr_err("failed to send lookup notification\n");
 }
 
+static int announce_one(struct sockaddr_qrtr *sq, struct qrtr_server *srv)
+{
+	int ret, retry;
+
+	for (retry = 0; retry < 50; retry++) {
+		/* A small MHI ring can be full right after boot */
+		ret = service_announce_new(sq, srv);
+		if (ret != -EAGAIN && ret != -ENOSPC && ret != -ENOMEM)
+			break;
+		msleep(10);
+	}
+	if (ret < 0 && ret != -ENODEV)
+		pr_warn("qrtr ns: announce to %u failed: %d\n", sq->sq_node, ret);
+	return ret;
+}
+
 /* Announce the list of servers registered on the local node */
 static int announce_servers(struct sockaddr_qrtr *sq)
 {
@@ -226,14 +243,9 @@ static int announce_servers(struct sockaddr_qrtr *sq)
 
 	/* Announce the list of servers registered in this node */
 	xa_for_each(&node->servers, index, srv) {
-		ret = service_announce_new(sq, srv);
-		if (ret < 0) {
-			if (ret == -ENODEV)
-				continue;
-
-			pr_err("failed to announce new service\n");
+		ret = announce_one(sq, srv);
+		if (ret < 0 && ret != -ENODEV)
 			return ret;
-		}
 	}
 
 	xa_for_each(&nodes, node_idx, node) {
@@ -242,7 +254,7 @@ static int announce_servers(struct sockaddr_qrtr *sq)
 			continue;
 
 		xa_for_each(&node->servers, index, srv) {
-			ret = service_announce_new(sq, srv);
+			ret = announce_one(sq, srv);
 			if (ret < 0 && ret != -ENODEV)
 				return ret;
 		}
