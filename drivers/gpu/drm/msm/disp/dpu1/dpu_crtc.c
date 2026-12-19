@@ -653,6 +653,42 @@ void dpu_crtc_vblank_callback(struct drm_crtc *crtc)
 	trace_dpu_crtc_vblank_cb(DRMID(crtc));
 }
 
+static void dpu_crtc_process_frame_event(struct drm_crtc *crtc, u32 event,
+					 ktime_t ts)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	bool frame_done = false;
+
+	DRM_DEBUG_ATOMIC("crtc%d event:%u ts:%lld\n", crtc->base.id, event,
+			ktime_to_ns(ts));
+
+	if (event & (DPU_ENCODER_FRAME_EVENT_DONE
+			| DPU_ENCODER_FRAME_EVENT_ERROR
+			| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
+
+		if (atomic_read(&dpu_crtc->frame_pending) < 1) {
+			/* ignore vblank when not pending */
+		} else if (atomic_dec_return(&dpu_crtc->frame_pending) == 0) {
+			trace_dpu_crtc_frame_event_done(DRMID(crtc), event);
+			dpu_core_perf_crtc_release_bw(crtc);
+		} else {
+			trace_dpu_crtc_frame_event_more_pending(DRMID(crtc),
+								event);
+		}
+
+		if (event & (DPU_ENCODER_FRAME_EVENT_DONE
+				| DPU_ENCODER_FRAME_EVENT_ERROR))
+			frame_done = true;
+	}
+
+	if (event & DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)
+		DPU_ERROR("crtc%d ts:%lld received panel dead event\n",
+			  crtc->base.id, ktime_to_ns(ts));
+
+	if (frame_done)
+		complete_all(&dpu_crtc->frame_done_comp);
+}
+
 static void dpu_crtc_frame_event_work(struct kthread_work *work)
 {
 	struct dpu_crtc_frame_event *fevent = container_of(work,
@@ -660,44 +696,24 @@ static void dpu_crtc_frame_event_work(struct kthread_work *work)
 	struct drm_crtc *crtc = fevent->crtc;
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	unsigned long flags;
-	bool frame_done = false;
+	int coalesced;
 
 	DPU_ATRACE_BEGIN("crtc_frame_event");
 
-	DRM_DEBUG_ATOMIC("crtc%d event:%u ts:%lld\n", crtc->base.id, fevent->event,
-			ktime_to_ns(fevent->ts));
-
-	if (fevent->event & (DPU_ENCODER_FRAME_EVENT_DONE
-				| DPU_ENCODER_FRAME_EVENT_ERROR
-				| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
-
-		if (atomic_read(&dpu_crtc->frame_pending) < 1) {
-			/* ignore vblank when not pending */
-		} else if (atomic_dec_return(&dpu_crtc->frame_pending) == 0) {
-			/* release bandwidth and other resources */
-			trace_dpu_crtc_frame_event_done(DRMID(crtc),
-							fevent->event);
-			dpu_core_perf_crtc_release_bw(crtc);
-		} else {
-			trace_dpu_crtc_frame_event_more_pending(DRMID(crtc),
-								fevent->event);
-		}
-
-		if (fevent->event & (DPU_ENCODER_FRAME_EVENT_DONE
-					| DPU_ENCODER_FRAME_EVENT_ERROR))
-			frame_done = true;
-	}
-
-	if (fevent->event & DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)
-		DPU_ERROR("crtc%d ts:%lld received panel dead event\n",
-				crtc->base.id, ktime_to_ns(fevent->ts));
-
-	if (frame_done)
-		complete_all(&dpu_crtc->frame_done_comp);
+	dpu_crtc_process_frame_event(crtc, fevent->event, fevent->ts);
 
 	spin_lock_irqsave(&dpu_crtc->spin_lock, flags);
 	list_add_tail(&fevent->list, &dpu_crtc->frame_event_list);
 	spin_unlock_irqrestore(&dpu_crtc->spin_lock, flags);
+
+	while ((coalesced = atomic_xchg(&dpu_crtc->frame_event_coalesced,
+					0)) > 0) {
+		while (coalesced--)
+			dpu_crtc_process_frame_event(crtc,
+					DPU_ENCODER_FRAME_EVENT_DONE,
+					ktime_get());
+	}
+
 	DPU_ATRACE_END("crtc_frame_event");
 }
 
@@ -737,7 +753,12 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
 	spin_unlock_irqrestore(&dpu_crtc->spin_lock, flags);
 
 	if (!fevent) {
-		DRM_ERROR_RATELIMITED("crtc%d event %d overflow\n", crtc->base.id, event);
+		if (event & (DPU_ENCODER_FRAME_EVENT_DONE
+				| DPU_ENCODER_FRAME_EVENT_ERROR))
+			atomic_inc(&dpu_crtc->frame_event_coalesced);
+		else
+			DRM_ERROR_RATELIMITED("crtc%d event %d overflow\n",
+					      crtc->base.id, event);
 		return;
 	}
 
