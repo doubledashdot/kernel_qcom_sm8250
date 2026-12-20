@@ -55,24 +55,12 @@ curl -LSs "https://raw.githubusercontent.com/doubledashdot/sKernelSU/master/kern
 export PATH="$TC_DIR/bin:$PATH"
 
 if ! [ -d "$TC_DIR" ]; then
-    echo -e "${YELLOW}Clang not found! Downloading...${NC}"
-    mkdir -p "$TC_DIR"
+    echo -e "${YELLOW}Clang not found! Cloning...${NC}"
 
-    ASSET_URL=$(
-        curl -fsSL https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases/latest |
-        jq -r '.assets[]
-            | select(.name | endswith(".tar.zst"))
-            | .browser_download_url' |
-        head -n1
-    )
-
-    if [ -z "$ASSET_URL" ]; then
-        echo -e "${RED}Failed to find latest release!${NC}"
-        exit 1
-    fi
-
-    if ! curl -L "$ASSET_URL" | tar --zstd -x -C "$TC_DIR" --strip-components=1; then
-        echo -e "${RED}Download failed!${NC}"
+    if ! git clone --depth=1 \
+        https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r596125.git \
+        "$TC_DIR"; then
+        echo -e "${RED}Clang clone failed!${NC}"
         exit 1
     fi
 
