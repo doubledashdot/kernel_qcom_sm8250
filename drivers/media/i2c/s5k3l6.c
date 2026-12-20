@@ -6,9 +6,13 @@
  */
 
 #include <linux/clk.h>
+#include <linux/gcd.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/math.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
@@ -23,7 +27,8 @@
 #define S5K3L6_MCLK_FREQ_19P2MHZ	19200000
 #define S5K3L6_LINK_FREQ_569P6MHZ	569600000ULL
 #define S5K3L6_DATA_LANES		4
-#define S5K3L6_BITS_PER_SAMPLE		10
+/* Sensor pixel clock from the stock sensormodule mode table. */
+#define S5K3L6_PIXEL_RATE		478000000ULL
 
 #define S5K3L6_REG_CHIP_ID		CCI_REG16(0x0000)
 #define S5K3L6_CHIP_ID			0x30c6
@@ -459,8 +464,7 @@ static int s5k3l6_init_controls(struct s5k3l6 *s5k3l6)
 	if (s5k3l6->link_freq)
 		s5k3l6->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
-	pixel_rate = div_u64(S5K3L6_LINK_FREQ_569P6MHZ * 2 * S5K3L6_DATA_LANES,
-			     S5K3L6_BITS_PER_SAMPLE);
+	pixel_rate = S5K3L6_PIXEL_RATE;
 	s5k3l6->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &s5k3l6_ctrl_ops,
 					       V4L2_CID_PIXEL_RATE,
 					       pixel_rate, pixel_rate, 1,
@@ -689,6 +693,85 @@ static int s5k3l6_get_selection(struct v4l2_subdev *sd,
 	}
 }
 
+static int s5k3l6_enum_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *state,
+				      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	struct s5k3l6 *s5k3l6 = to_s5k3l6(sd);
+	unsigned int i;
+
+	if (fie->code != s5k3l6_get_format_code(s5k3l6) || fie->index >= 32)
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(s5k3l6_supported_modes); i++) {
+		const struct s5k3l6_mode *mode = &s5k3l6_supported_modes[i];
+		u32 line_rate, divisor;
+		u64 vts;
+
+		if (fie->width != mode->width || fie->height != mode->height)
+			continue;
+
+		line_rate = DIV_ROUND_CLOSEST_ULL(S5K3L6_PIXEL_RATE,
+						  mode->hts);
+		vts = (u64)mode->vts << fie->index;
+		if (fie->index && vts * 15 > line_rate)
+			return -EINVAL;
+
+		divisor = gcd((u32)vts, line_rate);
+		fie->interval.numerator = vts / divisor;
+		fie->interval.denominator = line_rate / divisor;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static int s5k3l6_get_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct s5k3l6 *s5k3l6 = to_s5k3l6(sd);
+	const struct s5k3l6_mode *mode = s5k3l6->cur_mode;
+	u32 line_rate, vts, divisor;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+
+	line_rate = DIV_ROUND_CLOSEST_ULL(S5K3L6_PIXEL_RATE, mode->hts);
+	vts = mode->height + s5k3l6->vblank->val;
+	divisor = gcd(vts, line_rate);
+	fi->interval.numerator = vts / divisor;
+	fi->interval.denominator = line_rate / divisor;
+
+	return 0;
+}
+
+static int s5k3l6_set_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct s5k3l6 *s5k3l6 = to_s5k3l6(sd);
+	const struct s5k3l6_mode *mode = s5k3l6->cur_mode;
+	u64 denominator, vts;
+	int ret;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE ||
+	    !fi->interval.numerator || !fi->interval.denominator)
+		return -EINVAL;
+
+	denominator = (u64)mode->hts * fi->interval.denominator;
+	vts = mul_u64_add_u64_div_u64(S5K3L6_PIXEL_RATE,
+				      fi->interval.numerator,
+				      denominator / 2, denominator);
+	vts = clamp_t(u64, vts, mode->vts, S5K3L6_VTS_MAX);
+
+	ret = __v4l2_ctrl_s_ctrl(s5k3l6->vblank, vts - mode->height);
+	if (ret)
+		return ret;
+
+	return s5k3l6_get_frame_interval(sd, state, fi);
+}
+
 static int s5k3l6_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
@@ -715,6 +798,9 @@ static const struct v4l2_subdev_pad_ops s5k3l6_pad_ops = {
 	.get_selection = s5k3l6_get_selection,
 	.enum_mbus_code = s5k3l6_enum_mbus_code,
 	.enum_frame_size = s5k3l6_enum_frame_size,
+	.enum_frame_interval = s5k3l6_enum_frame_interval,
+	.get_frame_interval = s5k3l6_get_frame_interval,
+	.set_frame_interval = s5k3l6_set_frame_interval,
 	.enable_streams = s5k3l6_enable_streams,
 	.disable_streams = s5k3l6_disable_streams,
 };
