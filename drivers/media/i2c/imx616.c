@@ -6,10 +6,12 @@
  */
 
 #include <linux/clk.h>
+#include <linux/gcd.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -25,7 +27,6 @@
 #define IMX616_LINK_FREQ_514MHZ		514000000ULL
 #define IMX616_LINK_FREQ_554MHZ		554000000ULL
 #define IMX616_DATA_LANES		4
-#define IMX616_BITS_PER_SAMPLE		10
 
 #define IMX616_REG_CHIP_ID		CCI_REG16(0x0016)
 #define IMX616_CHIP_ID			0x0616
@@ -112,6 +113,7 @@ struct imx616_mode {
 	u32 height;
 	u32 llp;
 	u32 fll;
+	u64 pixel_rate;
 	u32 exposure_def;
 	u32 link_freq_idx;
 	struct v4l2_rect crop;
@@ -1177,6 +1179,7 @@ static const struct imx616_mode imx616_supported_modes[] = {
 		.height = 2448,
 		.llp = 7536,
 		.fll = 2514,
+		.pixel_rate = 568800000ULL,
 		.exposure_def = 2466,
 		.link_freq_idx = IMX616_LINK_FREQ_514MHZ_IDX,
 		.crop = { 16, 16, 6528, 4896 },
@@ -1190,6 +1193,7 @@ static const struct imx616_mode imx616_supported_modes[] = {
 		.height = 1836,
 		.llp = 3768,
 		.fll = 2514,
+		.pixel_rate = 568800000ULL,
 		.exposure_def = 2466,
 		.link_freq_idx = IMX616_LINK_FREQ_514MHZ_IDX,
 		.crop = { 16, 628, 6528, 3672 },
@@ -1203,6 +1207,7 @@ static const struct imx616_mode imx616_supported_modes[] = {
 		.height = 1224,
 		.llp = 2248,
 		.fll = 1290,
+		.pixel_rate = 348000000ULL,
 		.exposure_def = 1242,
 		.link_freq_idx = IMX616_LINK_FREQ_514MHZ_IDX,
 		.crop = { 16, 16, 6528, 4896 },
@@ -1215,8 +1220,7 @@ static const struct imx616_mode imx616_supported_modes[] = {
 
 static u64 imx616_pixel_rate_for_mode(const struct imx616_mode *mode)
 {
-	return div_u64(imx616_link_freq_menu[mode->link_freq_idx] * 2 *
-		       IMX616_DATA_LANES, IMX616_BITS_PER_SAMPLE);
+	return mode->pixel_rate;
 }
 
 static u32 imx616_get_format_code(struct imx616 *imx616)
@@ -1581,6 +1585,85 @@ static int imx616_get_selection(struct v4l2_subdev *sd,
 	}
 }
 
+static int imx616_enum_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *state,
+				      struct v4l2_subdev_frame_interval_enum *fie)
+{
+	struct imx616 *imx616 = to_imx616(sd);
+	unsigned int i;
+
+	if (fie->code != imx616_get_format_code(imx616) || fie->index >= 32)
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(imx616_supported_modes); i++) {
+		const struct imx616_mode *mode = &imx616_supported_modes[i];
+		u32 line_rate, divisor;
+		u64 vts;
+
+		if (fie->width != mode->width || fie->height != mode->height)
+			continue;
+
+		line_rate = DIV_ROUND_CLOSEST_ULL(mode->pixel_rate,
+						  mode->llp);
+		vts = (u64)mode->fll << fie->index;
+		if (fie->index && vts * 15 > line_rate)
+			return -EINVAL;
+
+		divisor = gcd((u32)vts, line_rate);
+		fie->interval.numerator = vts / divisor;
+		fie->interval.denominator = line_rate / divisor;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static int imx616_get_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct imx616 *imx616 = to_imx616(sd);
+	const struct imx616_mode *mode = imx616->cur_mode;
+	u32 line_rate, vts, divisor;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+
+	line_rate = DIV_ROUND_CLOSEST_ULL(mode->pixel_rate, mode->llp);
+	vts = mode->height + imx616->vblank->val;
+	divisor = gcd(vts, line_rate);
+	fi->interval.numerator = vts / divisor;
+	fi->interval.denominator = line_rate / divisor;
+
+	return 0;
+}
+
+static int imx616_set_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *state,
+				     struct v4l2_subdev_frame_interval *fi)
+{
+	struct imx616 *imx616 = to_imx616(sd);
+	const struct imx616_mode *mode = imx616->cur_mode;
+	u64 denominator, vts;
+	int ret;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE ||
+	    !fi->interval.numerator || !fi->interval.denominator)
+		return -EINVAL;
+
+	denominator = (u64)mode->llp * fi->interval.denominator;
+	vts = mul_u64_add_u64_div_u64(mode->pixel_rate,
+				      fi->interval.numerator,
+				      denominator / 2, denominator);
+	vts = clamp_t(u64, vts, mode->fll, IMX616_FLL_MAX);
+
+	ret = __v4l2_ctrl_s_ctrl(imx616->vblank, vts - mode->height);
+	if (ret)
+		return ret;
+
+	return imx616_get_frame_interval(sd, state, fi);
+}
+
 static int imx616_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
@@ -1607,6 +1690,9 @@ static const struct v4l2_subdev_pad_ops imx616_pad_ops = {
 	.get_selection = imx616_get_selection,
 	.enum_mbus_code = imx616_enum_mbus_code,
 	.enum_frame_size = imx616_enum_frame_size,
+	.enum_frame_interval = imx616_enum_frame_interval,
+	.get_frame_interval = imx616_get_frame_interval,
+	.set_frame_interval = imx616_set_frame_interval,
 	.enable_streams = imx616_enable_streams,
 	.disable_streams = imx616_disable_streams,
 };
