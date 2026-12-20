@@ -5,9 +5,12 @@
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/gcd.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/math.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
@@ -2843,6 +2846,92 @@ static int hi847_enum_frame_size(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int hi847_enum_frame_interval(struct v4l2_subdev *sd,
+				     struct v4l2_subdev_state *sd_state,
+				     struct v4l2_subdev_frame_interval_enum *fie)
+{
+	struct hi847 *hi847 = to_hi847(sd);
+	unsigned int i;
+
+	if (fie->code != MEDIA_BUS_FMT_SGRBG10_1X10 || fie->index >= 32)
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+		const struct hi847_mode *mode = &supported_modes[i];
+		u32 line_rate, divisor;
+		u64 vts;
+
+		if (!hi847_mode_supported(hi847, mode) ||
+		    fie->width != mode->width || fie->height != mode->height)
+			continue;
+
+		line_rate = DIV_ROUND_CLOSEST_ULL(
+			to_pixel_rate(mode->link_freq_index), mode->llp);
+		vts = (u64)mode->fll_def << fie->index;
+		if (fie->index && vts * 15 > line_rate)
+			return -EINVAL;
+
+		divisor = gcd((u32)vts, line_rate);
+		fie->interval.numerator = vts / divisor;
+		fie->interval.denominator = line_rate / divisor;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static int hi847_get_frame_interval(struct v4l2_subdev *sd,
+				    struct v4l2_subdev_state *sd_state,
+				    struct v4l2_subdev_frame_interval *fi)
+{
+	struct hi847 *hi847 = to_hi847(sd);
+	const struct hi847_mode *mode;
+	u32 line_rate, vts, divisor;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+
+	mutex_lock(&hi847->mutex);
+	mode = hi847->cur_mode;
+	line_rate = DIV_ROUND_CLOSEST_ULL(
+		to_pixel_rate(mode->link_freq_index), mode->llp);
+	vts = mode->height + hi847->vblank->val;
+	divisor = gcd(vts, line_rate);
+	fi->interval.numerator = vts / divisor;
+	fi->interval.denominator = line_rate / divisor;
+	mutex_unlock(&hi847->mutex);
+
+	return 0;
+}
+
+static int hi847_set_frame_interval(struct v4l2_subdev *sd,
+				    struct v4l2_subdev_state *sd_state,
+				    struct v4l2_subdev_frame_interval *fi)
+{
+	struct hi847 *hi847 = to_hi847(sd);
+	const struct hi847_mode *mode;
+	u64 denominator, vts;
+	int ret;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE ||
+	    !fi->interval.numerator || !fi->interval.denominator)
+		return -EINVAL;
+
+	mutex_lock(&hi847->mutex);
+	mode = hi847->cur_mode;
+	denominator = (u64)mode->llp * fi->interval.denominator;
+	vts = mul_u64_add_u64_div_u64(
+		to_pixel_rate(mode->link_freq_index),
+		fi->interval.numerator, denominator / 2, denominator);
+	vts = clamp_t(u64, vts, mode->fll_min, HI847_FLL_MAX);
+	ret = __v4l2_ctrl_s_ctrl(hi847->vblank, vts - mode->height);
+	mutex_unlock(&hi847->mutex);
+	if (ret)
+		return ret;
+
+	return hi847_get_frame_interval(sd, sd_state, fi);
+}
+
 static int hi847_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
 	struct hi847 *hi847 = to_hi847(sd);
@@ -2865,6 +2954,9 @@ static const struct v4l2_subdev_pad_ops hi847_pad_ops = {
 	.get_selection = hi847_get_selection,
 	.enum_mbus_code = hi847_enum_mbus_code,
 	.enum_frame_size = hi847_enum_frame_size,
+	.enum_frame_interval = hi847_enum_frame_interval,
+	.get_frame_interval = hi847_get_frame_interval,
+	.set_frame_interval = hi847_set_frame_interval,
 };
 
 static const struct v4l2_subdev_ops hi847_subdev_ops = {
