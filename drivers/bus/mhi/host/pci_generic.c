@@ -17,6 +17,7 @@
 #include <linux/pci-qcom-drv.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
+#include <linux/suspend.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
@@ -1415,6 +1416,12 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (pci_channel_offline(pdev) || test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
 		return;
 
+	if (pm_suspend_target_state != PM_SUSPEND_ON) {
+		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work,
+				   msecs_to_jiffies(500));
+		return;
+	}
+
 	/*
 	 * AER queues recovery before dropping the device lock. Blocking here
 	 * would deadlock with remove, which cancels this work under that lock.
@@ -1875,7 +1882,7 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
 
-	if (work_busy(&mhi_pdev->recovery_work.work))
+	if (work_busy(&mhi_pdev->recovery_work.work) & WORK_BUSY_RUNNING)
 		goto abort_suspend;
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
