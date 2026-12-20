@@ -286,9 +286,11 @@ static inline cfi_check_fn find_cfi_check(void *ptr)
 
 	f = find_module_cfi_check(ptr);
 
+#ifdef CONFIG_CFI_CLANG_SHADOW
 out:
 	if (!rcu)
 		rcu_nmi_exit();
+#endif
 
 	return f;
 }
