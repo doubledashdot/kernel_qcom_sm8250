@@ -78,6 +78,18 @@ static int cam_vfe_top_ver3_mux_get_base(struct cam_vfe_top_ver3_priv *top_priv,
 	return 0;
 }
 
+#include <linux/moduleparam.h>
+/* 0 = off, 1 = siempre turbo, 2 = auto (turbo solo si se pide >= turbo_min) */
+static uint cam_ife_force_turbo;
+module_param(cam_ife_force_turbo, uint, 0644);
+/* Hz; 0 = nivel svs_l1 del DT (576 MHz en kona) */
+static ulong cam_ife_turbo_min;
+module_param(cam_ife_turbo_min, ulong, 0644);
+/* Modo 2: reloj minimo del IFE en Hz (0 = sin piso). kona: 350/475/576/720 MHz */
+static ulong cam_ife_floor = 475000000;
+module_param(cam_ife_floor, ulong, 0644);
+extern atomic_t cam_isp_ovf_boost;
+
 static int cam_vfe_top_ver3_set_hw_clk_rate(
 	struct cam_vfe_top_ver3_priv *top_priv)
 {
@@ -95,9 +107,25 @@ static int cam_vfe_top_ver3_set_hw_clk_rate(
 		if (top_priv->req_clk_rate[i] > max_clk_rate)
 			max_clk_rate = top_priv->req_clk_rate[i];
 	}
+	if (cam_ife_force_turbo) {
+		unsigned long turbo =
+			soc_info->clk_rate[CAM_TURBO_VOTE][soc_info->src_clk_idx];
+		unsigned long min = cam_ife_turbo_min ? cam_ife_turbo_min :
+			soc_info->clk_rate[CAM_SVSL1_VOTE][soc_info->src_clk_idx];
+		bool boost = (cam_ife_force_turbo == 1) ||
+			(min && max_clk_rate >= min) ||
+			atomic_read(&cam_isp_ovf_boost);
+		if (cam_ife_force_turbo == 2 && max_clk_rate < cam_ife_floor)
+			max_clk_rate = cam_ife_floor;
+		if (boost && turbo > max_clk_rate)
+			max_clk_rate = turbo;
+	}
 	if (max_clk_rate == top_priv->hw_clk_rate)
 		return 0;
 
+	CAM_INFO(CAM_ISP, "VFE: Clock name=%s idx=%d clk=%llu force=%u",
+		soc_info->clk_name[soc_info->src_clk_idx],
+		soc_info->src_clk_idx, max_clk_rate, cam_ife_force_turbo);
 	CAM_DBG(CAM_PERF, "VFE: Clock name=%s idx=%d clk=%llu",
 		soc_info->clk_name[soc_info->src_clk_idx],
 		soc_info->src_clk_idx, max_clk_rate);

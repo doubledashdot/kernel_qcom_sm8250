@@ -19,7 +19,24 @@
 
 #if defined(CONFIG_USE_CAMERA_HW_BIG_DATA)
 #include "cam_sensor_cmn_header.h"
+
 #endif
+
+#include <linux/moduleparam.h>
+/* 0 = off, 1 = siempre turbo, 2 = auto (turbo solo si se pide >= turbo_min) */
+static uint cam_csid_force_turbo;
+module_param(cam_csid_force_turbo, uint, 0644);
+/* Hz; 0 = nivel svs_l1 del DT (576 MHz en kona) */
+static ulong cam_csid_turbo_min;
+module_param(cam_csid_turbo_min, ulong, 0644);
+
+/*
+ * Red de seguridad del modo auto: al primer "IPP fifo over flow" el IFE
+ * pasa a turbo hasta que la camara se cierre de verdad (> 5 s cerrada).
+ * Se lee desde cam_vfe_top_ver3.c.
+ */
+atomic_t cam_isp_ovf_boost = ATOMIC_INIT(0);
+static unsigned long cam_csid_last_close;
 
 /* Timeout value in msec */
 #define IFE_CSID_TIMEOUT                               1000
@@ -1338,6 +1355,11 @@ static int cam_ife_csid_enable_hw(struct cam_ife_csid_hw  *csid_hw)
 
 	/* Increment ref Count */
 	csid_hw->hw_info->open_count++;
+	if (csid_hw->hw_info->open_count == 1 && cam_csid_last_close &&
+		time_after(jiffies, cam_csid_last_close + 5 * HZ) &&
+		atomic_xchg(&cam_isp_ovf_boost, 0))
+		CAM_INFO(CAM_ISP, "CSID:%d turbo por desborde: reiniciado",
+			csid_hw->hw_intf->hw_idx);
 	if (csid_hw->hw_info->open_count > 1) {
 		CAM_DBG(CAM_ISP, "CSID hw has already been enabled");
 		return rc;
@@ -1445,6 +1467,7 @@ static int cam_ife_csid_disable_hw(struct cam_ife_csid_hw *csid_hw)
 		rc = 0;
 		return rc;
 	}
+	cam_csid_last_close = jiffies;
 
 	soc_info = &csid_hw->hw_info->soc_info;
 	csid_reg = csid_hw->csid_info->csid_reg;
@@ -4082,7 +4105,18 @@ static int cam_ife_csid_set_csid_clock(
 		(struct cam_ife_csid_clock_update_args *)cmd_args;
 
 	csid_hw->clk_rate = clk_update->clk_rate;
-	CAM_INFO(CAM_ISP, "CSID clock rate %llu", csid_hw->clk_rate);
+	if (cam_csid_force_turbo) {
+		struct cam_hw_soc_info *si = &csid_hw->hw_info->soc_info;
+		uint64_t turbo = si->clk_rate[CAM_TURBO_VOTE][si->src_clk_idx];
+		uint64_t min = cam_csid_turbo_min ? cam_csid_turbo_min :
+			si->clk_rate[CAM_SVSL1_VOTE][si->src_clk_idx];
+		bool boost = (cam_csid_force_turbo == 1) ||
+			(min && csid_hw->clk_rate >= min);
+		if (boost && turbo > csid_hw->clk_rate)
+			csid_hw->clk_rate = turbo;
+	}
+	CAM_INFO(CAM_ISP, "CSID clock rate %llu (pedido %llu) force=%u",
+		csid_hw->clk_rate, clk_update->clk_rate, cam_csid_force_turbo);
 
 	return 0;
 }
@@ -4621,6 +4655,11 @@ irqreturn_t cam_ife_csid_irq(int irq_num, void *data)
 			CAM_ERR(CAM_ISP,
 				"CSID:%d IPP fifo over flow",
 				csid_hw->hw_intf->hw_idx);
+			if (cam_csid_force_turbo == 2 &&
+				!atomic_xchg(&cam_isp_ovf_boost, 1))
+				CAM_INFO(CAM_ISP,
+					"CSID:%d desborde -> IFE a turbo",
+					csid_hw->hw_intf->hw_idx);
 			/* Stop IPP path immediately */
 			cam_io_w_mb(CAM_CSID_HALT_IMMEDIATELY,
 				soc_info->reg_map[0].mem_base +
