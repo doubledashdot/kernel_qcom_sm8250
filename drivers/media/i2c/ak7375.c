@@ -100,6 +100,8 @@ struct ak7375_device {
 
 	/* active or standby mode */
 	bool active;
+
+	s32 cur_pos;
 };
 
 static inline struct ak7375_device *to_ak7375_vcm(struct v4l2_ctrl *ctrl)
@@ -134,16 +136,38 @@ static int ak7375_i2c_write(struct ak7375_device *ak7375,
 	return 0;
 }
 
+static int ak7375_write_position(struct ak7375_device *dev_vcm, s32 pos)
+{
+	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
+	int ret;
+
+	ret = ak7375_i2c_write(dev_vcm, cdef->reg_position,
+			       pos << cdef->shift_pos, 2);
+	if (!ret)
+		dev_vcm->cur_pos = pos;
+
+	return ret;
+}
+
 static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ak7375_device *dev_vcm = to_ak7375_vcm(ctrl);
 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
+	s32 pos = dev_vcm->cur_pos;
+	int ret;
 
-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
-		return ak7375_i2c_write(dev_vcm, cdef->reg_position,
-					ctrl->val << cdef->shift_pos, 2);
+	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
+		return -EINVAL;
 
-	return -EINVAL;
+	while (abs(ctrl->val - pos) > cdef->ctrl_steps) {
+		pos += ctrl->val > pos ? cdef->ctrl_steps : -cdef->ctrl_steps;
+		ret = ak7375_write_position(dev_vcm, pos);
+		if (ret)
+			return ret;
+		usleep_range(cdef->ctrl_delay_us, cdef->ctrl_delay_us + 10);
+	}
+
+	return ak7375_write_position(dev_vcm, ctrl->val);
 }
 
 static const struct v4l2_ctrl_ops ak7375_vcm_ctrl_ops = {
@@ -249,6 +273,7 @@ static int ak7375_init_controls(struct ak7375_device *dev_vcm)
 
 	dev_vcm->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
 					    far, near, cdef->focus_steps, far);
+	dev_vcm->cur_pos = far;
 
 	if (hdl->error)
 		dev_err(dev_vcm->sd.dev, "%s fail error: 0x%x\n",
@@ -346,6 +371,8 @@ static int __maybe_unused ak7375_vcm_suspend(struct device *dev)
 		usleep_range(cdef->ctrl_delay_us, cdef->ctrl_delay_us + 10);
 	}
 
+	ak7375_dev->cur_pos = 0;
+
 	if (cdef->has_standby) {
 		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
 				       cdef->mode_standby, 1);
@@ -409,6 +436,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 		usleep_range(cdef->ctrl_delay_us, cdef->ctrl_delay_us + 10);
 	}
 
+	ak7375_dev->cur_pos = ak7375_dev->focus->val;
 	ak7375_dev->active = true;
 
 	return 0;
