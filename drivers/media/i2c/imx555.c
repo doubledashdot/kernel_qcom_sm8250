@@ -43,8 +43,10 @@
 #define IMX555_REG_VTS		CCI_REG16(0x0340)
 #define IMX555_REG_HTS		CCI_REG16(0x0342)
 
-/* From com.samsung.sensor.imx555.so gain conversion (clamp 0x380). */
-#define IMX555_AGAIN_MAX	896
+/* Linear 1/16x units, 16 = 1x .. 128 = 8x; reg encodes 1024/(1024-reg). */
+#define IMX555_AGAIN_MIN	16
+#define IMX555_AGAIN_MAX	128
+#define IMX555_AGAIN_REG_MAX	896
 
 /* RAW10 at 2394 Mpixel/s over three C-PHY trios, 16 bits per 7 symbols. */
 #define IMX555_LINK_FREQ	1745625000LL
@@ -179,6 +181,14 @@ static int imx555_set_exposure(struct imx555 *sensor, u32 exposure)
 	return ret ?: release;
 }
 
+static u16 imx555_again_to_reg(s32 gain)
+{
+	u32 val = clamp_t(u32, gain, IMX555_AGAIN_MIN, IMX555_AGAIN_MAX);
+	u32 reg = 1024 - DIV_ROUND_CLOSEST(1024 * IMX555_AGAIN_MIN, val);
+
+	return min_t(u32, reg, IMX555_AGAIN_REG_MAX);
+}
+
 static int imx555_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx555 *sensor = container_of(ctrl->handler, struct imx555,
@@ -204,7 +214,7 @@ static int imx555_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
 		ret = cci_write(sensor->regmap, IMX555_REG_ANALOG_GAIN,
-				ctrl->val, NULL);
+				imx555_again_to_reg(ctrl->val), NULL);
 		break;
 	case V4L2_CID_VBLANK:
 		ret = cci_write(sensor->regmap, IMX555_REG_VTS,
@@ -278,7 +288,8 @@ static int imx555_ctrls_init(struct imx555 *sensor)
 					     sensor->mode->vts -
 					     sensor->mode->exposure_offset);
 	v4l2_ctrl_new_std(&sensor->ctrls, &imx555_ctrl_ops,
-			  V4L2_CID_ANALOGUE_GAIN, 0, IMX555_AGAIN_MAX, 1, 0);
+			  V4L2_CID_ANALOGUE_GAIN, IMX555_AGAIN_MIN,
+			  IMX555_AGAIN_MAX, 1, IMX555_AGAIN_MIN);
 	sensor->hblank = v4l2_ctrl_new_std(&sensor->ctrls, &imx555_ctrl_ops,
 					   V4L2_CID_HBLANK, 0, 0xffff, 1, 0);
 	sensor->vblank = v4l2_ctrl_new_std(&sensor->ctrls, &imx555_ctrl_ops,
