@@ -64,8 +64,9 @@
 
 /* Analog gain controls from sensor */
 #define HI847_REG_ANALOG_GAIN		0x0212
-#define HI847_ANAL_GAIN_MIN		0
-#define HI847_ANAL_GAIN_MAX		240
+/* Linear 1/16x units, 16 = 1x .. 256 = 16x; reg = gain - 16. */
+#define HI847_ANAL_GAIN_MIN		16
+#define HI847_ANAL_GAIN_MAX		256
 #define HI847_ANAL_GAIN_STEP		1
 
 /* Digital gain controls from sensor */
@@ -2484,7 +2485,8 @@ static int hi847_set_ctrl(struct v4l2_ctrl *ctrl)
 	switch (ctrl->id) {
 	case V4L2_CID_ANALOGUE_GAIN:
 		ret = hi847_write_reg(hi847, HI847_REG_ANALOG_GAIN,
-				      HI847_REG_VALUE_16BIT, ctrl->val);
+				      HI847_REG_VALUE_16BIT,
+				      ctrl->val - HI847_ANAL_GAIN_MIN);
 		break;
 
 	case V4L2_CID_DIGITAL_GAIN:
