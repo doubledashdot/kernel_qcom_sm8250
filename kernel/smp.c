@@ -244,6 +244,7 @@ struct csd_wait_state {
 	u64 ts_resend;		/* When the last IPI was re-sent, 0 if never. */
 	int bug_id;
 	unsigned long nmessages;
+	bool retry_checked;
 };
 
 /*
@@ -291,6 +292,18 @@ static bool csd_lock_wait_toolong(call_single_data_t *csd, struct csd_wait_state
 	ts_now = ktime_get_mono_fast_ns();
 	/* How long since we last checked for a stuck CSD lock.*/
 	ts_delta = ts_now - state->ts_report;
+	if (unlikely(ts_delta >= 250 * NSEC_PER_MSEC && !state->retry_checked &&
+		     ts_now >= state->ts_start && csd_lock_timeout_ns &&
+		     (flags & CSD_FLAG_TYPE_MASK) == CSD_TYPE_SYNC)) {
+		state->retry_checked = true;
+		cpu = csd_lock_wait_getcpu(csd);
+		if ((unsigned int)cpu < nr_cpu_ids && cpu_online(cpu) &&
+		    !llist_empty(&per_cpu(call_single_queue, cpu)) &&
+		    !READ_ONCE(per_cpu(cur_csd, cpu))) {
+			state->ts_resend = ts_now;
+			arch_send_call_function_single_ipi(cpu);
+		}
+	}
 	if (likely(ts_delta <= csd_lock_timeout_ns * (state->nmessages + 1) *
 			       (!state->nmessages ? 1 : (ilog2(num_online_cpus()) / 2 + 1)) ||
 		   csd_lock_timeout_ns == 0))
