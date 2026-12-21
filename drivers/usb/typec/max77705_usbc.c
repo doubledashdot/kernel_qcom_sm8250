@@ -1574,7 +1574,9 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	mutex_init(&usbc->irq_lock);
 	spin_lock_init(&usbc->vdm_lock);
 	init_completion(&usbc->cmd_done);
-	usbc->wq = alloc_ordered_workqueue("%s", WQ_MEM_RECLAIM, dev_name(dev));
+	/* Port polling and role changes need the I2C adapter to be awake. */
+	usbc->wq = alloc_ordered_workqueue("%s", WQ_MEM_RECLAIM | WQ_FREEZABLE,
+					   dev_name(dev));
 	if (!usbc->wq)
 		return -ENOMEM;
 	usbc->last_orient = TYPEC_ORIENTATION_NONE;
