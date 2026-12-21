@@ -1187,6 +1187,10 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 	if (ret)
 		return IRQ_HANDLED;
 
+	/* MAX77705 can keep the parent IRQ asserted after STATUS clears. */
+	if (!val && of_device_is_compatible(chip->dev->of_node, "maxim,max77705-battery"))
+		return IRQ_HANDLED;
+
 	if ((val & STATUS_SMN_BIT) || (val & STATUS_SMX_BIT) ||
 	    (val & STATUS_DSOCI_BIT)) {
 		dev_dbg(chip->dev, "SOC threshold INTR\n");
