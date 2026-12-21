@@ -58,6 +58,7 @@ struct max77693_haptic {
 	struct regulator *motor_reg;
 
 	bool enabled;
+	bool supply_enabled;
 	bool suspend_state;
 	spinlock_t lock;
 	unsigned int magnitude;
@@ -180,6 +181,25 @@ static int max77693_haptic_lowsys(struct max77693_haptic *haptic, bool enable)
 	return 0;
 }
 
+static int max77693_haptic_set_supply(struct max77693_haptic *haptic, bool on)
+{
+	int error;
+
+	if (haptic->supply_enabled == on)
+		return 0;
+
+	error = on ? regulator_enable(haptic->motor_reg) :
+		     regulator_disable(haptic->motor_reg);
+	if (error) {
+		dev_err(haptic->dev, "failed to %s regulator: %d\n",
+			str_enable_disable(on), error);
+		return error;
+	}
+
+	haptic->supply_enabled = on;
+	return 0;
+}
+
 static void max77693_haptic_enable(struct max77693_haptic *haptic,
 				   unsigned int pwm_duty)
 {
@@ -187,6 +207,10 @@ static void max77693_haptic_enable(struct max77693_haptic *haptic,
 	int error;
 
 	if (haptic->enabled)
+		return;
+
+	if (haptic->dev_type == TYPE_MAX77705 &&
+	    max77693_haptic_set_supply(haptic, true))
 		return;
 
 	pwm_init_state(haptic->pwm_dev, &state);
@@ -197,7 +221,7 @@ static void max77693_haptic_enable(struct max77693_haptic *haptic,
 	if (error) {
 		dev_err(haptic->dev,
 			"failed to enable haptic pwm device: %d\n", error);
-		return;
+		goto err_enable_pwm;
 	}
 
 	error = max77693_haptic_lowsys(haptic, true);
@@ -216,6 +240,9 @@ err_enable_config:
 	max77693_haptic_lowsys(haptic, false);
 err_enable_lowsys:
 	pwm_disable(haptic->pwm_dev);
+err_enable_pwm:
+	if (haptic->dev_type == TYPE_MAX77705)
+		max77693_haptic_set_supply(haptic, false);
 }
 
 static void max77693_haptic_disable(struct max77693_haptic *haptic)
@@ -235,6 +262,8 @@ static void max77693_haptic_disable(struct max77693_haptic *haptic)
 
 	pwm_disable(haptic->pwm_dev);
 	haptic->enabled = false;
+	if (haptic->dev_type == TYPE_MAX77705)
+		max77693_haptic_set_supply(haptic, false);
 
 	return;
 
@@ -289,7 +318,8 @@ static int max77693_haptic_play_effect(struct input_dev *dev, void *data,
 	haptic->pwm_duty = pwm_duty;
 	spin_unlock_irqrestore(&haptic->lock, flags);
 
-	schedule_work(&haptic->work);
+	/* Serialize changes to the motor supply with system sleep. */
+	queue_work(system_freezable_wq, &haptic->work);
 
 	return 0;
 }
@@ -303,10 +333,12 @@ static int max77693_haptic_open(struct input_dev *dev)
 	if (error)
 		return error;
 
-	error = regulator_enable(haptic->motor_reg);
+	/* MAX77705 has a separate motor supply needed only during playback. */
+	if (haptic->dev_type == TYPE_MAX77705)
+		return 0;
+
+	error = max77693_haptic_set_supply(haptic, true);
 	if (error) {
-		dev_err(haptic->dev,
-			"failed to enable regulator: %d\n", error);
 		max77843_haptic_bias(haptic, false);
 		return error;
 	}
@@ -317,16 +349,10 @@ static int max77693_haptic_open(struct input_dev *dev)
 static void max77693_haptic_close(struct input_dev *dev)
 {
 	struct max77693_haptic *haptic = input_get_drvdata(dev);
-	int error;
 
 	cancel_work_sync(&haptic->work);
 	max77693_haptic_disable(haptic);
-
-	error = regulator_disable(haptic->motor_reg);
-	if (error)
-		dev_err(haptic->dev,
-			"failed to disable regulator: %d\n", error);
-
+	max77693_haptic_set_supply(haptic, false);
 	max77843_haptic_bias(haptic, false);
 }
 
