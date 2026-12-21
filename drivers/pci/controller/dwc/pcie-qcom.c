@@ -37,6 +37,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/types.h>
 #include <linux/units.h>
 
@@ -341,6 +342,8 @@ struct qcom_pcie {
 	bool drv_phy_retained;
 	bool hold_l0;
 	bool restore_l1;
+	struct qmp *qmp;
+	bool cx_held;
 	bool use_pm_opp;
 	struct mutex reset_lock;
 };
@@ -2264,6 +2267,11 @@ static int qcom_pcie_parse_legacy_binding(struct qcom_pcie *pcie)
 	return 0;
 }
 
+static void qcom_pcie_put_qmp(void *data)
+{
+	qmp_put(data);
+}
+
 static int qcom_pcie_probe(struct platform_device *pdev)
 {
 	struct qcom_pcie_perst *perst, *tmp_perst;
@@ -2346,6 +2354,20 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 	pcie->pci = pci;
 
 	pcie->cfg = pcie_cfg;
+
+	if (IS_REACHABLE(CONFIG_QCOM_AOSS_QMP) &&
+	    of_device_is_compatible(dev->of_node, "qcom,pcie-sm8250") &&
+	    of_property_present(dev->of_node, "qcom,qmp")) {
+		pcie->qmp = qmp_get(dev);
+		if (IS_ERR(pcie->qmp)) {
+			ret = dev_err_probe(dev, PTR_ERR(pcie->qmp), "Cannot get AOSS channel\n");
+			goto err_pm_runtime_put;
+		}
+
+		ret = devm_add_action_or_reset(dev, qcom_pcie_put_qmp, pcie->qmp);
+		if (ret)
+			goto err_pm_runtime_put;
+	}
 
 	pcie->parf = devm_platform_ioremap_resource_byname(pdev, "parf");
 	if (IS_ERR(pcie->parf)) {
@@ -2706,6 +2728,22 @@ static int qcom_pcie_drv_restore(struct qcom_pcie *pcie)
 	return ret;
 }
 
+static int qcom_pcie_set_cx_floor(struct qcom_pcie *pcie, bool hold)
+{
+	int ret;
+
+	if (!IS_REACHABLE(CONFIG_QCOM_AOSS_QMP) || !pcie->qmp)
+		return 0;
+
+	/* A lost acknowledgment still requires a release in complete(). */
+	ret = qmp_send(pcie->qmp, "{class: cx_mol, res: cx, val: %s}",
+		       hold ? "mol" : "off");
+	if (hold || !ret)
+		pcie->cx_held = hold;
+
+	return ret;
+}
+
 static int qcom_pcie_suspend_late(struct device *dev)
 {
 	const struct qcom_pcie_cfg *cfg = of_device_get_match_data(dev);
@@ -2723,7 +2761,22 @@ static int qcom_pcie_suspend_late(struct device *dev)
 	if (!pcie->drv_ep) {
 		if (!qcom_pcie_link_up(pcie->pci))
 			return 0;
-		return qcom_pcie_hold_l0(pcie);
+
+		ret = qcom_pcie_hold_l0(pcie);
+		if (ret)
+			return ret;
+
+		/*
+		 * Without a firmware handoff the modem link stays in L0.
+		 * CX collapse loses the link even with L1 inhibited. Keep
+		 * CX at its minimum operating level but let DDR sleep.
+		 */
+		ret = qcom_pcie_set_cx_floor(pcie, true);
+		if (ret) {
+			qcom_pcie_release_l0(pcie);
+			dev_err_ratelimited(dev, "Cannot retain CX for PCIe2: %d\n", ret);
+		}
+		return ret;
 	}
 
 	ep = pcie->drv_ep;
@@ -2820,8 +2873,13 @@ static void qcom_pcie_complete(struct device *dev)
 	 * inhibit until the endpoint and its MHI clients have resumed,
 	 * including when a suspend attempt is aborted.
 	 */
-	if (of_device_get_match_data(dev) == &cfg_1_9_0 && pcie && pcie->hold_l0)
+	if (of_device_get_match_data(dev) != &cfg_1_9_0 || !pcie)
+		return;
+
+	if (pcie->hold_l0)
 		qcom_pcie_release_l0(pcie);
+	if (pcie->cx_held && qcom_pcie_set_cx_floor(pcie, false))
+		dev_err_ratelimited(dev, "Cannot release PCIe2 CX floor\n");
 }
 
 static int qcom_pcie_suspend_noirq(struct device *dev)
