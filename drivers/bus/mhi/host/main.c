@@ -9,6 +9,7 @@
 #include <linux/dma-direction.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
@@ -45,10 +46,11 @@ int __must_check mhi_poll_reg_field(struct mhi_controller *mhi_cntrl,
 				    u32 mask, u32 val, u32 delayus,
 				    u32 timeout_ms)
 {
+	ktime_t deadline = ktime_add_ms(ktime_get(), timeout_ms);
+	u32 out;
 	int ret;
-	u32 out, retry = (timeout_ms * 1000) / delayus;
 
-	while (retry--) {
+	for (;;) {
 		ret = mhi_read_reg_field(mhi_cntrl, base, offset, mask, &out);
 		if (ret)
 			return ret;
@@ -56,10 +58,12 @@ int __must_check mhi_poll_reg_field(struct mhi_controller *mhi_cntrl,
 		if (out == val)
 			return 0;
 
+		/* Account for register access and scheduler delays between polls. */
+		if (ktime_compare(ktime_get(), deadline) >= 0)
+			return -ETIMEDOUT;
+
 		fsleep(delayus);
 	}
-
-	return -ETIMEDOUT;
 }
 
 void mhi_write_reg(struct mhi_controller *mhi_cntrl, void __iomem *base,
