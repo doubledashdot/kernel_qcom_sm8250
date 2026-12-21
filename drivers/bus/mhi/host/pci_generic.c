@@ -1854,11 +1854,21 @@ static pci_ers_result_t mhi_pci_slot_reset(struct pci_dev *pdev)
 static void mhi_pci_io_resume(struct pci_dev *pdev)
 {
 	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
+	struct workqueue_struct *wq = system_long_wq;
 
 	dev_err(&pdev->dev, "PCI slot reset done\n");
 
 	clear_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status);
-	queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
+
+	/*
+	 * On r8q AER can finish during device resume. Run recovery as
+	 * soon as workqueues thaw instead of polling the suspend state
+	 * while the modem firmware loader is still frozen.
+	 */
+	if (mhi_pdev->r8q && pm_suspend_target_state != PM_SUSPEND_ON)
+		wq = system_freezable_wq;
+
+	queue_delayed_work(wq, &mhi_pdev->recovery_work, 0);
 }
 
 static const struct pci_error_handlers mhi_pci_err_handler = {
@@ -1874,6 +1884,7 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	unsigned int busy;
 	int err;
 
 	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
@@ -1882,7 +1893,9 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
 
-	if (work_busy(&mhi_pdev->recovery_work.work) & WORK_BUSY_RUNNING)
+	/* A queued SDX55 restart must not be delayed by another s2idle cycle. */
+	busy = work_busy(&mhi_pdev->recovery_work.work);
+	if ((busy & WORK_BUSY_RUNNING) || (mhi_pdev->r8q && system_sleep && busy))
 		goto abort_suspend;
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
