@@ -18,6 +18,12 @@ properties:
   compatible:
     const: qcom,pcie-sm8250
 
+  qcom,qmp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Reference to the AOSS side-channel message RAM for maintaining
+      the CX operating level while the external modem link stays in L0.
+
   reg:
     minItems: 5
     maxItems: 6
