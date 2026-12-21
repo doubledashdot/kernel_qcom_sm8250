@@ -446,6 +446,7 @@ static inline void rpmh_rsc_clear_tcs(struct rsc_drv *drv, int tcs_id)
 	__tcs_set_trigger(drv, tcs_id, false);
 	write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
 	writel_relaxed(BIT(tcs_id), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+	readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 
 	for (j = 0; j < TCS_TYPE_NR; j++) {
 		tcs = &drv->tcs[j];
@@ -460,10 +461,11 @@ static inline void rpmh_rsc_clear_tcs(struct rsc_drv *drv, int tcs_id)
 		enable_tcs_irq(drv, tcs_id, false);
 }
 
-static void rpmh_rsc_reclaim_stuck_tcs(struct rsc_drv *drv,
+static bool rpmh_rsc_reclaim_stuck_tcs(struct rsc_drv *drv,
 				       struct tcs_group *tcs)
 {
 	unsigned long max = tcs->offset + tcs->num_tcs;
+	bool reclaimed = false;
 	int i = tcs->offset;
 
 	lockdep_assert_held(&drv->lock);
@@ -476,7 +478,10 @@ static void rpmh_rsc_reclaim_stuck_tcs(struct rsc_drv *drv,
 		dev_warn_ratelimited(drv->dev,
 				     "reclaiming timed-out TCS %d\n", i);
 		rpmh_rsc_clear_tcs(drv, i);
+		reclaimed = true;
 	}
+
+	return reclaimed;
 }
 
 void rpmh_rsc_abort_req(struct rsc_drv *drv, const struct tcs_request *msg)
@@ -500,7 +505,7 @@ void rpmh_rsc_abort_req(struct rsc_drv *drv, const struct tcs_request *msg)
 		}
 	}
 	spin_unlock_irqrestore(&drv->lock, flags);
-	wake_up(&drv->tcs_wait);
+	wake_up_all(&drv->tcs_wait);
 }
 
 static irqreturn_t tcs_tx_done(int irq, void *p)
@@ -514,12 +519,21 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 
 	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
+		if (i >= drv->num_tcs)
+			continue;
+
 		spin_lock(&drv->lock);
-		req = get_req_from_tcs(drv, i);
-		if (WARN_ON(!req)) {
-			rpmh_rsc_clear_tcs(drv, i);
+		if (!(readl_relaxed(drv->tcs_base +
+				    drv->regs[RSC_DRV_IRQ_STATUS]) & BIT(i))) {
 			spin_unlock(&drv->lock);
-			wake_up(&drv->tcs_wait);
+			continue;
+		}
+
+		req = get_req_from_tcs(drv, i);
+		if (!req) {
+			writel_relaxed(BIT(i), drv->tcs_base +
+				       drv->regs[RSC_DRV_IRQ_CLEAR]);
+			spin_unlock(&drv->lock);
 			continue;
 		}
 
@@ -532,9 +546,9 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 
 		/* Clear AMC trigger & enable modes, disable irq & reclaim TCS */
 		rpmh_rsc_clear_tcs(drv, i);
-		spin_unlock(&drv->lock);
-		wake_up(&drv->tcs_wait);
 		rpmh_tx_done(req);
+		spin_unlock(&drv->lock);
+		wake_up_all(&drv->tcs_wait);
 	}
 
 	return IRQ_HANDLED;
@@ -713,6 +727,7 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
 int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 {
 	struct tcs_group *tcs;
+	bool reclaimed = false;
 	int tcs_id;
 
 	might_sleep();
@@ -728,10 +743,12 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 				    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
 				    drv->lock, msecs_to_jiffies(10000));
 	if (tcs_id < 0) {
-		rpmh_rsc_reclaim_stuck_tcs(drv, tcs);
+		reclaimed = rpmh_rsc_reclaim_stuck_tcs(drv, tcs);
 		tcs_id = claim_tcs_for_req(drv, tcs, msg);
 		if (tcs_id < 0) {
 			spin_unlock_irq(&drv->lock);
+			if (reclaimed)
+				wake_up_all(&drv->tcs_wait);
 			return -ETIMEDOUT;
 		}
 	}
@@ -749,6 +766,8 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 		enable_tcs_irq(drv, tcs_id, true);
 	}
 	spin_unlock_irq(&drv->lock);
+	if (reclaimed)
+		wake_up_all(&drv->tcs_wait);
 
 	/*
 	 * These two can be done after the lock is released because:
