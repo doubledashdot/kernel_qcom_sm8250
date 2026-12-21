@@ -513,7 +513,6 @@ static const struct mhi_pci_dev_info mhi_r8q_sdx55_info = {
 	.mru_default = 32768,
 	.sideband_wake = false,
 	.no_msix = true,
-	.no_m3 = true,
 };
 
 static const struct mhi_pci_dev_info mhi_qcom_sdx35_info = {
@@ -1220,7 +1219,7 @@ struct mhi_pci_device {
 	enum mhi_state saved_state;
 	bool fast_suspend;
 	bool r8q;
-	bool no_m3;
+	bool keep_d0;
 	bool reset_on_remove;
 };
 
@@ -1387,7 +1386,7 @@ static int mhi_pci_restart(struct mhi_pci_device *mhi_pdev)
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	int ret;
 
-	if (!mhi_pdev->no_m3)
+	if (!mhi_pdev->keep_d0)
 		return mhi_sync_power_up(mhi_cntrl);
 
 	/*
@@ -1553,12 +1552,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (info == &mhi_foxconn_sdx55_info && of_machine_is_compatible("samsung,r8q")) {
 		info = &mhi_r8q_sdx55_info;
 		/*
-		 * PCIe2 has a WAKE# IRQ but no eSOC power sequencer for the
-		 * external SDX55M. D3/M3/ASPM L1 transitions can drop the
-		 * link and trigger fatal AER / SoC reset during recovery.
-		 * PCI_DEV_FLAGS_NO_D3 also prevents pci_pm_suspend_noirq() from
-		 * placing the no_m3 endpoint (and root port) into D3hot during
-		 * s2idle, avoiding D3hot->D0 link-down resets into SAHARA.
+		 * PCIe2 has WAKE# but no eSOC power sequencer. Keep both
+		 * ends of the link in D0 while the modem acknowledges M3
+		 * and stops accessing host memory during system sleep.
 		 */
 		pci_d3cold_disable(pdev);
 		pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
@@ -1594,6 +1590,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (info == &mhi_r8q_sdx55_info) {
 		/* 1 GiB DDR window: SDX55 maps voice mailbox only inside it. */
 		mhi_cntrl->iova_stop = 0x3fffffff;
+		/* Use Kona's MHI timeout for sleep, not the firmware timeout. */
+		mhi_cntrl->pm_timeout_ms = 2000;
 	}
 	mhi_cntrl->fw_image = info->fw;
 	mhi_cntrl->edl_image = info->edl;
@@ -1607,8 +1605,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->mru = info->mru_default;
 	mhi_cntrl->name = info->name;
 
-	mhi_pdev->no_m3 = info->no_m3;
 	mhi_pdev->r8q = info == &mhi_r8q_sdx55_info;
+	mhi_pdev->keep_d0 = info->no_m3 || mhi_pdev->r8q;
 
 	if (!pdev->is_virtfn)
 		mhi_pdev->reset_on_remove = info->reset_on_remove;
@@ -1671,8 +1669,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!pdev->is_virtfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
-	/* Allow runtime suspend only if both PME from D3Hot and M3 are supported */
-	if (pci_pme_capable(pdev, PCI_D3hot) && !(info->no_m3)) {
+	/* Runtime suspend needs both PME from D3hot and permission to enter D3. */
+	if (pci_pme_capable(pdev, PCI_D3hot) && !mhi_pdev->keep_d0) {
 		pm_runtime_set_autosuspend_delay(&pdev->dev, 2000);
 		pm_runtime_use_autosuspend(&pdev->dev);
 		pm_runtime_mark_last_busy(&pdev->dev);
@@ -1712,7 +1710,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	}
 
 	/* balancing probe put_noidle */
-	if (pci_pme_capable(pdev, PCI_D3hot) && !mhi_pdev->no_m3)
+	if (pci_pme_capable(pdev, PCI_D3hot) && !mhi_pdev->keep_d0)
 		pm_runtime_get_noresume(&pdev->dev);
 
 	if (mhi_pdev->reset_on_remove)
@@ -1845,7 +1843,7 @@ static pci_ers_result_t mhi_pci_slot_reset(struct pci_dev *pdev)
 		return PCI_ERS_RESULT_DISCONNECT;
 	}
 
-	if (mhi_pdev->no_m3)
+	if (mhi_pdev->keep_d0)
 		pci_disable_link_state_locked(pdev, PCIE_LINK_STATE_ALL);
 
 	return PCI_ERS_RESULT_RECOVERED;
@@ -1922,12 +1920,25 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 	/* Transition to M3 state */
 	err = mhi_pm_suspend(mhi_cntrl);
 	if (err) {
-		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
+		/*
+		 * No resume callback follows a failed suspend. If the modem
+		 * never acknowledged M3 the host is stuck in M3_ENTER. Let
+		 * the firmware loader thaw before recovering, then fall back
+		 * to host-only suspend for this controller.
+		 */
+		if (mhi_pdev->r8q && err == -ETIMEDOUT &&
+		    !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status)) {
+			dev_warn(dev, "M3 timed out, falling back to host-only suspend\n");
+			mhi_cntrl->no_m3 = true;
+			queue_delayed_work(system_freezable_wq, &mhi_pdev->recovery_work, 0);
+		} else {
+			dev_err(dev, "failed to suspend device: %d\n", err);
+		}
 		goto abort_suspend;
 	}
 
 pci_suspend:
-	if (!mhi_cntrl->no_m3) {
+	if (!mhi_pdev->keep_d0) {
 		pci_disable_device(pdev);
 		pci_wake_from_d3(pdev, true);
 	}
@@ -1970,7 +1981,7 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 			goto err_recovery;
 	}
 
-	if (!mhi_cntrl->no_m3) {
+	if (!mhi_pdev->keep_d0) {
 		err = pci_enable_device(pdev);
 		if (err)
 			goto err_recovery;
@@ -1989,7 +2000,13 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	else
 		err = mhi_pm_resume(mhi_cntrl);
 	if (err) {
-		dev_err(&pdev->dev, "failed to resume device: %d\n", err);
+		if (!fast && mhi_pdev->r8q && err == -ETIMEDOUT &&
+		    !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status)) {
+			dev_warn(dev, "M0 timed out, falling back to host-only suspend\n");
+			mhi_cntrl->no_m3 = true;
+		} else {
+			dev_err(dev, "failed to resume device: %d\n", err);
+		}
 		goto err_recovery;
 	}
 
