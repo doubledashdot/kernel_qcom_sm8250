@@ -880,7 +880,8 @@ int mhi_pm_fast_suspend(struct mhi_controller *cntrl, enum mhi_state *saved)
 	enum mhi_state hw_state = MHI_STATE_MAX;
 	int ret = -EAGAIN;
 
-	if (!cntrl->no_m3 || !ctrl || ctrl->offload_ev || ctrl->cl_manage)
+	/* A firmware handoff uses host-only suspend even on M3-capable devices. */
+	if (!ctrl || ctrl->offload_ev || ctrl->cl_manage)
 		return -EOPNOTSUPP;
 
 	wait_event_timeout(cntrl->state_event,
@@ -976,6 +977,7 @@ EXPORT_SYMBOL_GPL(mhi_pm_fast_resume);
 
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 {
+	u32 timeout_ms = mhi_cntrl->pm_timeout_ms ?: mhi_cntrl->timeout_ms;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	enum mhi_pm_state new_state;
 	int ret;
@@ -1055,14 +1057,14 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 		ret = wait_event_timeout(mhi_cntrl->state_event,
 					 mhi_cntrl->dev_state == MHI_STATE_M3 ||
 					 MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state),
-					 msecs_to_jiffies(mhi_cntrl->timeout_ms));
+					 msecs_to_jiffies(timeout_ms));
 
 		if (!ret || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
 			dev_err(dev,
 				"Did not enter M3 state, MHI state: %s, PM state: %s\n",
 				mhi_state_str(mhi_cntrl->dev_state),
 				to_mhi_pm_state_str(mhi_cntrl->pm_state));
-			return -EIO;
+			return ret ? -EIO : -ETIMEDOUT;
 		}
 	}
 
@@ -1074,6 +1076,7 @@ EXPORT_SYMBOL_GPL(mhi_pm_suspend);
 
 static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 {
+	u32 timeout_ms = mhi_cntrl->pm_timeout_ms ?: mhi_cntrl->timeout_ms;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	enum mhi_pm_state cur_state;
 	int ret;
@@ -1126,14 +1129,14 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 				 mhi_cntrl->dev_state == MHI_STATE_M0 ||
 				 mhi_cntrl->dev_state == MHI_STATE_M2 ||
 				 MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state),
-				 msecs_to_jiffies(mhi_cntrl->timeout_ms));
+				 msecs_to_jiffies(timeout_ms));
 
 	if (!ret || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
 		dev_err(dev,
 			"Did not enter M0 state, MHI state: %s, PM state: %s\n",
 			mhi_state_str(mhi_cntrl->dev_state),
 			to_mhi_pm_state_str(mhi_cntrl->pm_state));
-		return -EIO;
+		return ret ? -EIO : -ETIMEDOUT;
 	}
 
 	return 0;
