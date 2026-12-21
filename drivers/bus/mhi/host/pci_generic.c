@@ -1251,8 +1251,11 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 		break;
 	case MHI_CB_EE_MISSION_MODE:
 		pm_runtime_allow(&pdev->dev);
-		if (mhi_pdev->boot_ws)
+		if (mhi_pdev->boot_ws && READ_ONCE(mhi_pdev->mission_deadline)) {
+			/* QMI and EFS channels are created after this notification. */
 			__pm_relax(mhi_pdev->boot_ws);
+			__pm_wakeup_event(mhi_pdev->boot_ws, 15000);
+		}
 		break;
 	default:
 		break;
@@ -1392,13 +1395,13 @@ static int mhi_pci_restart(struct mhi_pci_device *mhi_pdev)
 
 	/*
 	 * On r8q the recovery worker can finish before userspace has
-	 * loaded the modem firmware. Keep suspend blocked until mission
-	 * mode, but bound the wait in case the modem never responds.
+	 * loaded the modem firmware. Bound the wait for mission mode
+	 * before starting the shorter channel setup window.
 	 */
 	if (mhi_pdev->boot_ws)
 		__pm_wakeup_event(mhi_pdev->boot_ws, mhi_cntrl->ready_timeout_ms);
-	mhi_pdev->mission_deadline = jiffies +
-		msecs_to_jiffies(mhi_cntrl->ready_timeout_ms);
+	WRITE_ONCE(mhi_pdev->mission_deadline,
+		   jiffies + msecs_to_jiffies(mhi_cntrl->ready_timeout_ms));
 
 	ret = mhi_async_power_up(mhi_cntrl);
 	if (ret && mhi_pdev->boot_ws)
@@ -1514,7 +1517,7 @@ static void health_check(struct timer_list *t)
 	if (mhi_cntrl->ee != MHI_EE_AMSS && mhi_pdev->mission_deadline &&
 	    time_after(jiffies, mhi_pdev->mission_deadline)) {
 		dev_err(mhi_cntrl->cntrl_dev, "No mission mode, recovering\n");
-		mhi_pdev->mission_deadline = 0;
+		WRITE_ONCE(mhi_pdev->mission_deadline, 0);
 		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 		return;
 	}
@@ -2007,9 +2010,14 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 		pci_wake_from_d3(pdev, false);
 	}
 
-	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
-			mhi_cntrl->ee != MHI_EE_AMSS)
-		return 0; /* Nothing to do at MHI level */
+	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
+		return 0;
+
+	if (READ_ONCE(mhi_cntrl->ee) != MHI_EE_AMSS) {
+		if (mhi_pdev->r8q && READ_ONCE(mhi_pdev->mission_deadline))
+			mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+		return 0;
+	}
 
 	/* Restore the host state before restarting the health check. */
 	if (fast)
