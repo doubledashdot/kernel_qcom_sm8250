@@ -1216,6 +1216,7 @@ struct mhi_pci_device {
 	struct wakeup_source *boot_ws;
 	struct timer_list health_check_timer;
 	unsigned long status;
+	unsigned long mission_deadline;
 	enum mhi_state saved_state;
 	bool fast_suspend;
 	bool r8q;
@@ -1396,6 +1397,8 @@ static int mhi_pci_restart(struct mhi_pci_device *mhi_pdev)
 	 */
 	if (mhi_pdev->boot_ws)
 		__pm_wakeup_event(mhi_pdev->boot_ws, mhi_cntrl->ready_timeout_ms);
+	mhi_pdev->mission_deadline = jiffies +
+		msecs_to_jiffies(mhi_cntrl->ready_timeout_ms);
 
 	ret = mhi_async_power_up(mhi_cntrl);
 	if (ret && mhi_pdev->boot_ws)
@@ -1412,8 +1415,14 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
 	int err;
 
-	if (pci_channel_offline(pdev) || test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status))
+	if (pci_channel_offline(pdev))
 		return;
+
+	if (test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status)) {
+		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work,
+				   msecs_to_jiffies(5000));
+		return;
+	}
 
 	if (pm_suspend_target_state != PM_SUSPEND_ON) {
 		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work,
@@ -1498,6 +1507,14 @@ static void health_check(struct timer_list *t)
 
 	if (!mhi_pci_is_alive(mhi_cntrl)) {
 		dev_err(mhi_cntrl->cntrl_dev, "Device died\n");
+		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
+		return;
+	}
+
+	if (mhi_cntrl->ee != MHI_EE_AMSS && mhi_pdev->mission_deadline &&
+	    time_after(jiffies, mhi_pdev->mission_deadline)) {
+		dev_err(mhi_cntrl->cntrl_dev, "No mission mode, recovering\n");
+		mhi_pdev->mission_deadline = 0;
 		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 		return;
 	}
