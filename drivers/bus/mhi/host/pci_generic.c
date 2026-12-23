@@ -1212,6 +1212,7 @@ struct mhi_pci_device {
 	struct mhi_controller mhi_cntrl;
 	struct pci_saved_state *pci_state;
 	struct delayed_work recovery_work;
+	struct delayed_work resume_work;
 	struct wakeup_source *recovery_ws;
 	struct wakeup_source *boot_ws;
 	struct timer_list health_check_timer;
@@ -1560,6 +1561,8 @@ err_get_chdb:
 	return ret;
 }
 
+static void mhi_pci_resume_work(struct work_struct *work);
+
 static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	const struct mhi_pci_dev_info *info = (struct mhi_pci_dev_info *) id->driver_data;
@@ -1589,6 +1592,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -ENOMEM;
 
 	INIT_DELAYED_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+	INIT_DELAYED_WORK(&mhi_pdev->resume_work, mhi_pci_resume_work);
 
 	if (pdev->is_virtfn && info->vf_config)
 		mhi_cntrl_config = info->vf_config;
@@ -1720,6 +1724,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
+	cancel_delayed_work_sync(&mhi_pdev->resume_work);
 	cancel_delayed_work_sync(&mhi_pdev->recovery_work);
 	wakeup_source_unregister(mhi_pdev->recovery_ws);
 	mhi_pdev->recovery_ws = NULL;
@@ -1916,6 +1921,10 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 	if ((busy & WORK_BUSY_RUNNING) || (mhi_pdev->r8q && system_sleep && busy))
 		goto abort_suspend;
 
+	if (delayed_work_pending(&mhi_pdev->resume_work) ||
+	    (work_busy(&mhi_pdev->resume_work.work) & WORK_BUSY_RUNNING))
+		goto abort_suspend;
+
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 			mhi_cntrl->ee != MHI_EE_AMSS)
 		goto pci_suspend; /* Nothing to do at MHI level */
@@ -2085,9 +2094,31 @@ static int __maybe_unused mhi_pci_suspend_late(struct device *dev)
 	return 0;
 }
 
+static void mhi_pci_resume_work(struct work_struct *work)
+{
+	struct mhi_pci_device *mhi_pdev = container_of(work,
+						       struct mhi_pci_device,
+						       resume_work.work);
+
+	if (pm_suspend_target_state != PM_SUSPEND_ON) {
+		queue_delayed_work(system_long_wq, &mhi_pdev->resume_work,
+				   msecs_to_jiffies(500));
+		return;
+	}
+
+	mhi_pci_runtime_resume(mhi_pdev->mhi_cntrl.cntrl_dev);
+}
+
 static int __maybe_unused mhi_pci_resume(struct device *dev)
 {
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 	int ret;
+
+	if (mhi_pdev->r8q) {
+		queue_delayed_work(system_long_wq, &mhi_pdev->resume_work, 0);
+		pm_runtime_enable(dev);
+		return 0;
+	}
 
 	/* Depending the platform, device may have lost power (d3cold), we need
 	 * to resume it now to check its state and recover when necessary.
@@ -2110,6 +2141,7 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
 	 */
 	if (!to_pci_dev(dev)->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
+	cancel_delayed_work_sync(&mhi_pdev->resume_work);
 	cancel_delayed_work_sync(&mhi_pdev->recovery_work);
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
