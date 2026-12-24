@@ -15,6 +15,7 @@
 #include <linux/of_address.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
@@ -2345,6 +2346,15 @@ static int qmp_ufs_probe(struct platform_device *pdev)
 		goto err_node_put;
 
 	ret = qmp_ufs_register_clocks(qmp, np);
+	if (ret)
+		goto err_node_put;
+
+	/*
+	 * Enable runtime PM before creating the child phy device so
+	 * phy_power_on()/phy_power_off() propagate runtime PM to this
+	 * platform device and allow ufs_phy_gdsc to power off when idle.
+	 */
+	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		goto err_node_put;
 
