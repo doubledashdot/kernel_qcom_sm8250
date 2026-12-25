@@ -27,6 +27,7 @@
 
 		rkp_mem: memory@b0200000 {
 			reg = <0x0 0xb0200000 0x0 0x200000>;
+			no-map;
 		};
 	};
 };
