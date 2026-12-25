@@ -1974,6 +1974,32 @@ static void gic_enable_nmi_support(void)
 		gic_chip.flags |= IRQCHIP_SUPPORTS_NMI;
 }
 
+/* Read only the target redistributor, without relying on a remote IPI. */
+void gicv3_dump_rdist(unsigned int cpu)
+{
+	void __iomem *rd, *sgi;
+	u32 waker;
+
+	if (!gic_data.rdists.rdist || !cpu_online(cpu))
+		return;
+
+	rd = READ_ONCE(per_cpu_ptr(gic_data.rdists.rdist, cpu)->rd_base);
+	if (!rd)
+		return;
+
+	waker = readl_relaxed(rd + GICR_WAKER);
+	if (waker & (GICR_WAKER_ProcessorSleep | GICR_WAKER_ChildrenAsleep)) {
+		pr_warn("r8q-stall: CPU%u GICR_WAKER=%#x\n", cpu, waker);
+		return;
+	}
+
+	sgi = rd + SZ_64K;
+	pr_warn("r8q-stall: CPU%u GICR_WAKER=%#x enable=%#x pending=%#x active=%#x\n",
+		cpu, waker, readl_relaxed(sgi + GICR_ISENABLER0),
+		readl_relaxed(sgi + GICR_ISPENDR0),
+		readl_relaxed(sgi + GICR_ISACTIVER0));
+}
+
 static int __init gic_init_bases(phys_addr_t dist_phys_base,
 				 void __iomem *dist_base,
 				 struct redist_region *rdist_regs,
