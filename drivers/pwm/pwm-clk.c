@@ -48,15 +48,14 @@ static int pwm_clk_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 
 	if (!state->enabled) {
 		if (pwm->state.enabled) {
-			clk_disable(pcchip->clk);
+			clk_disable_unprepare(pcchip->clk);
 			pcchip->clk_enabled = false;
 		}
 		return 0;
 	} else if (!pwm->state.enabled) {
-		ret = clk_enable(pcchip->clk);
+		ret = clk_prepare_enable(pcchip->clk);
 		if (ret)
 			return ret;
-		pcchip->clk_enabled = true;
 	}
 
 	/*
@@ -69,12 +68,23 @@ static int pwm_clk_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	rate = DIV64_U64_ROUND_UP(NSEC_PER_SEC, period);
 	ret = clk_set_rate(pcchip->clk, rate);
 	if (ret)
-		return ret;
+		goto err_disable;
 
 	if (state->polarity == PWM_POLARITY_INVERSED)
 		duty_cycle = period - duty_cycle;
 
-	return clk_set_duty_cycle(pcchip->clk, duty_cycle, period);
+	ret = clk_set_duty_cycle(pcchip->clk, duty_cycle, period);
+	if (ret)
+		goto err_disable;
+
+	pcchip->clk_enabled = true;
+	return 0;
+
+err_disable:
+	if (!pwm->state.enabled)
+		clk_disable_unprepare(pcchip->clk);
+
+	return ret;
 }
 
 static const struct pwm_ops pwm_clk_ops = {
@@ -92,7 +102,7 @@ static int pwm_clk_probe(struct platform_device *pdev)
 		return PTR_ERR(chip);
 	pcchip = to_pwm_clk_chip(chip);
 
-	pcchip->clk = devm_clk_get_prepared(&pdev->dev, NULL);
+	pcchip->clk = devm_clk_get(&pdev->dev, NULL);
 	if (IS_ERR(pcchip->clk))
 		return dev_err_probe(&pdev->dev, PTR_ERR(pcchip->clk),
 				     "Failed to get clock\n");
@@ -115,7 +125,7 @@ static void pwm_clk_remove(struct platform_device *pdev)
 	pwmchip_remove(chip);
 
 	if (pcchip->clk_enabled)
-		clk_disable(pcchip->clk);
+		clk_disable_unprepare(pcchip->clk);
 }
 
 static const struct of_device_id pwm_clk_dt_ids[] = {
