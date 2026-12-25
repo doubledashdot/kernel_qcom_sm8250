@@ -414,8 +414,30 @@ static void qcom_pcie_clear_aspm_l0s(struct dw_pcie *pci)
 	dw_pcie_dbi_ro_wr_dis(pci);
 }
 
+static bool qcom_pcie_r8q_fixed_wifi(struct dw_pcie *pci)
+{
+	struct device_node *np = pci->dev->of_node;
+	struct device_node *port, *wifi;
+	bool fixed;
+
+	if (!of_machine_is_compatible("samsung,r8q"))
+		return false;
+
+	port = of_pci_find_child_device(np, PCI_DEVFN(0, 0));
+	if (!port)
+		return false;
+
+	wifi = of_pci_find_child_device(port, PCI_DEVFN(0, 0));
+	fixed = of_device_is_compatible(wifi, "pci17cb,1101");
+	of_node_put(wifi);
+	of_node_put(port);
+
+	return fixed;
+}
+
 static void qcom_pcie_set_slot_cap(struct dw_pcie *pci)
 {
+	bool fixed_wifi = qcom_pcie_r8q_fixed_wifi(pci);
 	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	u32 val;
 
@@ -434,6 +456,15 @@ static void qcom_pcie_set_slot_cap(struct dw_pcie *pci)
 	 * Attention Button Present in Slot Capabilities.
 	 */
 	val &= ~PCI_EXP_SLTCAP_ABP;
+
+	/*
+	 * The soldered QCA6390 has no hotplug slot. Advertising one
+	 * prevents the PCI core from putting the port into D3 without
+	 * native hotplug handling, keeping the PHY on during suspend.
+	 */
+	if (fixed_wifi)
+		val &= ~(PCI_EXP_SLTCAP_HPC | PCI_EXP_SLTCAP_HPS);
+
 	writel(val, pci->dbi_base + offset + PCI_EXP_SLTCAP);
 
 	dw_pcie_dbi_ro_wr_dis(pci);
