@@ -44,8 +44,10 @@ struct psci_0_1_function_ids {
 struct psci_0_1_function_ids get_psci_0_1_function_ids(void);
 
 #if defined(CONFIG_ARM_PSCI_FW)
+void psci_system_warm_reset(void);
 int __init psci_dt_init(void);
 #else
+static inline void psci_system_warm_reset(void) {}
 static inline int psci_dt_init(void) { return 0; }
 #endif
 
