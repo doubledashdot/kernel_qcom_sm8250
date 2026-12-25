@@ -18,6 +18,9 @@
 #include <linux/mman.h>
 #include <linux/mm.h>
 #include <linux/nospec.h>
+#include <linux/of.h>
+#include <linux/panic.h>
+#include <linux/psci.h>
 #include <linux/stddef.h>
 #include <linux/sysctl.h>
 #include <linux/unistd.h>
@@ -118,6 +121,15 @@ void machine_power_off(void)
 	do_kernel_power_off();
 }
 
+static bool r8q_warm_panic_reset __ro_after_init;
+
+static int __init r8q_init_panic_reset(void)
+{
+	r8q_warm_panic_reset = of_machine_is_compatible("samsung,r8q");
+	return 0;
+}
+arch_initcall(r8q_init_panic_reset);
+
 /*
  * Restart requires that the secondary CPUs stop performing any activity
  * while the primary CPU resets the system. Systems with multiple CPUs must
@@ -132,6 +144,15 @@ void machine_restart(char *cmd)
 	/* Disable interrupts first */
 	local_irq_disable();
 	smp_send_stop();
+
+	/*
+	 * The r8q U-Boot EFI reset handler maps both warm and cold resets
+	 * to SYSTEM_RESET. Try to preserve ramoops across a panic before
+	 * falling back to the normal restart path.
+	 */
+	if (r8q_warm_panic_reset && panic_in_progress() &&
+	    panic_reboot_mode == REBOOT_UNDEFINED)
+		psci_system_warm_reset();
 
 	/*
 	 * UpdateCapsule() depends on the system being reset via
