@@ -17,6 +17,17 @@
 	aliases {
 		serial0 = &uart6;
 	};
+
+	reserved-memory {
+		hdm_mem: memory@9fb00000 {
+			reg = <0x0 0x9fb00000 0x0 0x1000>;
+			no-map;
+		};
+
+		rkp_mem: memory@b0200000 {
+			reg = <0x0 0xb0200000 0x0 0x200000>;
+		};
+	};
 };
 
 /*
