@@ -946,8 +946,33 @@ static void arm64_send_ipi(const cpumask_t *mask, unsigned int nr)
 			__ipi_send_single(get_ipi_desc(cpu, nr), cpu);
 }
 
+static bool r8q_dump_ipi __ro_after_init;
+
+static int __init r8q_init_ipi_dump(void)
+{
+	r8q_dump_ipi = of_machine_is_compatible("samsung,r8q");
+	return 0;
+}
+arch_initcall(r8q_init_ipi_dump);
+
 static void arm64_backtrace_ipi(cpumask_t *mask)
 {
+	unsigned int cpu;
+
+	if (IS_ENABLED(CONFIG_ARM_GIC_V3) && r8q_dump_ipi) {
+		for_each_cpu_and(cpu, mask, cpu_online_mask) {
+			struct irq_desc *desc = get_ipi_desc(cpu, IPI_CALL_FUNC);
+
+			if (!desc)
+				continue;
+
+			pr_warn("r8q-stall: CPU%u call SGI=%lu count=%u\n", cpu,
+				irq_desc_get_irq_data(desc)->hwirq,
+				irq_desc_kstat_cpu(desc, cpu));
+			gicv3_dump_rdist(cpu);
+		}
+	}
+
 	arm64_send_ipi(mask, IPI_CPU_BACKTRACE);
 }
 

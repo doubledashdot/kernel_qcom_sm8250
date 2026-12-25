@@ -642,6 +642,8 @@ int its_init(struct fwnode_handle *handle, struct rdists *rdists,
 	     struct irq_domain *domain, u8 irq_prio);
 int mbi_init(struct fwnode_handle *fwnode, struct irq_domain *parent);
 
+void gicv3_dump_rdist(unsigned int cpu);
+
 static inline bool gic_enable_sre(void)
 {
 	u32 val;
