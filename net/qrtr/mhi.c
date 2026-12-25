@@ -14,6 +14,7 @@ struct qrtr_mhi_dev {
 	struct qrtr_endpoint ep;
 	struct mhi_device *mhi_dev;
 	struct device *dev;
+	bool retained_m3;
 };
 
 /* From MHI to QRTR */
@@ -166,6 +167,7 @@ MODULE_DEVICE_TABLE(mhi, qcom_mhi_qrtr_id_table);
 static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 {
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 	enum mhi_state state;
 
 	/*
@@ -177,6 +179,9 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 		return 0;
 
 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
+	qdev->retained_m3 = mhi_dev->mhi_cntrl->m3_status_lost &&
+			    state == MHI_STATE_M3;
+
 	/*
 	 * If the device is in suspend state, then no need for the
 	 * client driver to unprepare the channels.
@@ -198,6 +203,15 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 
 	if (mhi_dev->mhi_cntrl->no_m3)
 		return 0;
+
+	/*
+	 * PERST# can clear MHISTATUS before the controller resumes.
+	 * Don't prepare channels we left running in suspend_late().
+	 */
+	if (qdev->retained_m3) {
+		qdev->retained_m3 = false;
+		return 0;
+	}
 
 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
 	/*
