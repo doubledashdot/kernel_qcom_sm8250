@@ -41,6 +41,14 @@
 	reg = <0x0 0x80b00000 0x0 0x8700000>;
 };
 
+/* Split the 1 MiB region into console, pmsg and three crash records. */
+&ramoops_mem {
+	/delete-property/ ftrace-size;
+	/delete-property/ flags;
+	console-size = <0x80000>;
+	record-size = <0x20000>;
+};
+
 &adsp {
 	firmware-name = "qcom/sm8250/Samsung/r8q/adsp.mdt";
 	status = "okay";

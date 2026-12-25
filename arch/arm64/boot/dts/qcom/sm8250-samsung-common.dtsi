@@ -101,7 +101,7 @@
 			no-map;
 		};
 
-		ramoops@9fa00000 {
+		ramoops_mem: ramoops@9fa00000 {
 			compatible = "ramoops";
 			reg = <0x0 0x9fa00000 0x0 0x100000>;
 			record-size = <0x4000>;
