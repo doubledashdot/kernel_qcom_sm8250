@@ -1091,12 +1091,25 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))
 		return -EIO;
 
-	if (!mhi_cntrl->no_m3 &&
-	    mhi_get_mhi_state(mhi_cntrl) != MHI_STATE_M3) {
-		dev_warn(dev, "Resuming from non M3 state (%s)\n",
-			 mhi_state_str(mhi_get_mhi_state(mhi_cntrl)));
-		if (!force)
-			return -EINVAL;
+	if (!mhi_cntrl->no_m3) {
+		enum mhi_state state = mhi_get_mhi_state(mhi_cntrl);
+
+		/*
+		 * Some endpoints retain firmware across PERST# but lose
+		 * MHISTATUS. Only trust a completed M3 transition on forced
+		 * resume. The M0 acknowledgment below is still required.
+		 */
+		if (force && mhi_cntrl->m3_status_lost &&
+		    state == MHI_STATE_RESET &&
+		    mhi_cntrl->dev_state == MHI_STATE_M3 &&
+		    mhi_cntrl->pm_state == MHI_PM_M3) {
+			dev_dbg(dev, "Restoring retained M3 context after PCIe reset\n");
+		} else if (state != MHI_STATE_M3) {
+			dev_warn(dev, "Resuming from non M3 state (%s)\n",
+				 mhi_state_str(state));
+			if (!force)
+				return -EINVAL;
+		}
 	}
 
 	mhi_pm_notify_lpm(mhi_cntrl, MHI_CB_LPM_EXIT);
