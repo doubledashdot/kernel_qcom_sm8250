@@ -393,6 +393,9 @@ int ath11k_mhi_register(struct ath11k_pci *ab_pci)
 		ath11k_mhi_config = &ath11k_mhi_config_qcn9074;
 		break;
 	case ATH11K_HW_QCA6390_HW20:
+		/* PERST# during PCIe L2 clears MHISTATUS on the r8q. */
+		mhi_ctrl->m3_status_lost = of_machine_is_compatible("samsung,r8q");
+		fallthrough;
 	case ATH11K_HW_WCN6855_HW20:
 	case ATH11K_HW_WCN6855_HW21:
 	case ATH11K_HW_QCA2066_HW21:
