@@ -21,6 +21,10 @@
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
+/* DRV needs ASPM L1 substates, but both sides stay in PCI D0. */
+#define R8Q_LINK_DISABLE	(PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_CLKPM | \
+				 PCIE_LINK_STATE_L1_1_PCIPM | PCIE_LINK_STATE_L1_2_PCIPM)
+
 static bool r8q_drv_suspend = true;
 module_param(r8q_drv_suspend, bool, 0600);
 MODULE_PARM_DESC(r8q_drv_suspend, "Use MHI fast suspend and PCIe DRV on r8q");
@@ -1581,7 +1585,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		 */
 		pci_d3cold_disable(pdev);
 		pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
-		pci_disable_link_state(pdev, PCIE_LINK_STATE_ALL);
+		pci_disable_link_state(pdev, R8Q_LINK_DISABLE);
 	}
 
 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
@@ -1869,7 +1873,8 @@ static pci_ers_result_t mhi_pci_slot_reset(struct pci_dev *pdev)
 	}
 
 	if (mhi_pdev->keep_d0)
-		pci_disable_link_state_locked(pdev, PCIE_LINK_STATE_ALL);
+		pci_disable_link_state_locked(pdev, mhi_pdev->r8q ? R8Q_LINK_DISABLE :
+					      PCIE_LINK_STATE_ALL);
 
 	return PCI_ERS_RESULT_RECOVERED;
 }
