@@ -362,6 +362,8 @@ void drm_sysfb_plane_helper_atomic_update(struct drm_plane *plane, struct drm_at
 		iosys_map_incr(&dst, drm_fb_clip_offset(dst_pitch, dst_format, &dst_clip));
 		blit_to_crtc(&dst, &dst_pitch, shadow_plane_state->data, fb, &damage,
 			     &shadow_plane_state->fmtcnv_state);
+		if (sysfb->flush_scanout)
+			sysfb->flush_scanout(sysfb, dst_clip.y1, dst_clip.y2);
 	}
 
 	drm_dev_exit(idx);
@@ -396,6 +398,9 @@ void drm_sysfb_plane_helper_atomic_disable(struct drm_plane *plane,
 	/* Clear buffer to black if disabled */
 	for (i = 0; i < lines; ++i)
 		iosys_map_memset(&sysfb->fb_addr, dst_pitch * i, 0, dst_size);
+
+	if (sysfb->flush_scanout)
+		sysfb->flush_scanout(sysfb, 0, lines);
 
 	drm_dev_exit(idx);
 }

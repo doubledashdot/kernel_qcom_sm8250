@@ -9,5 +9,6 @@ obj-$(CONFIG_DRM_SYSFB_HELPER)	+= drm_sysfb_helper.o
 obj-$(CONFIG_DRM_COREBOOTDRM)	+= corebootdrm.o
 obj-$(CONFIG_DRM_EFIDRM)	+= efidrm.o
 obj-$(CONFIG_DRM_OFDRM)		+= ofdrm.o
+obj-$(CONFIG_DRM_R8Q_SPLASH)	+= r8q_splash.o
 obj-$(CONFIG_DRM_SIMPLEDRM)	+= simpledrm.o
 obj-$(CONFIG_DRM_VESADRM)	+= vesadrm.o
