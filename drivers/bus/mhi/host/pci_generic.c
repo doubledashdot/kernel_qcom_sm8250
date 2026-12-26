@@ -1227,6 +1227,7 @@ struct mhi_pci_device {
 	bool fast_suspend;
 	bool r8q;
 	bool keep_d0;
+	bool owns_no_d3;
 	bool reset_on_remove;
 };
 
@@ -1568,6 +1569,13 @@ err_get_chdb:
 
 static void mhi_pci_resume_work(struct work_struct *work);
 
+static void mhi_pci_clear_no_d3(void *data)
+{
+	struct pci_dev *pdev = data;
+
+	pdev->dev_flags &= ~PCI_DEV_FLAGS_NO_D3;
+}
+
 static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	const struct mhi_pci_dev_info *info = (struct mhi_pci_dev_info *) id->driver_data;
@@ -1585,7 +1593,6 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		 * and stops accessing host memory during system sleep.
 		 */
 		pci_d3cold_disable(pdev);
-		pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
 		pci_disable_link_state(pdev, R8Q_LINK_DISABLE);
 	}
 
@@ -1595,6 +1602,15 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_pdev = devm_kzalloc_obj(&pdev->dev, *mhi_pdev);
 	if (!mhi_pdev)
 		return -ENOMEM;
+
+	/* Never override a NO_D3 quirk supplied by the PCI core. */
+	if (info == &mhi_r8q_sdx55_info && !(pdev->dev_flags & PCI_DEV_FLAGS_NO_D3)) {
+		pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+		err = devm_add_action_or_reset(&pdev->dev, mhi_pci_clear_no_d3, pdev);
+		if (err)
+			return err;
+		mhi_pdev->owns_no_d3 = true;
+	}
 
 	INIT_DELAYED_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
 	INIT_DELAYED_WORK(&mhi_pdev->resume_work, mhi_pci_resume_work);
@@ -1973,7 +1989,7 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 	}
 
 	/* Only a completed device transition can authorize link shutdown. */
-	if (system_sleep && mhi_pdev->r8q && !mhi_cntrl->no_m3 &&
+	if (system_sleep && mhi_pdev->owns_no_d3 && !mhi_cntrl->no_m3 &&
 	    READ_ONCE(mhi_cntrl->dev_state) == MHI_STATE_M3 &&
 	    !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status) &&
 	    !test_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status))
@@ -2043,7 +2059,8 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 
 	/* Do not read MHISTATUS through an inaccessible BAR after retraining. */
 	if (mhi_pdev->r8q && !fast &&
-	    (pci_channel_offline(pdev) || !pci_device_is_present(pdev)))
+	    (pdev->current_state != PCI_D0 || pci_channel_offline(pdev) ||
+	     !pci_device_is_present(pdev)))
 		goto err_recovery;
 
 	/* Restore the host state before restarting the health check. */

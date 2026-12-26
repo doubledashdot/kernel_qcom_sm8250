@@ -51,6 +51,8 @@
 #define PARF_CLKREQ_OVERRIDE			0x2b0
 #define PARF_SYS_CTRL				0x00
 #define PARF_PM_CTRL				0x20
+#define PARF_PM_STTS				0x24
+#define PARF_PM_STTS_L23_READY			BIT(5)
 #define PARF_PCS_DEEMPH				0x34
 #define PARF_PCS_SWING				0x38
 #define PARF_PHY_CTRL				0x40
@@ -2940,8 +2942,9 @@ static int qcom_pcie_suspend_late(struct device *dev)
 		if (pm_wakeup_pending())
 			return -EBUSY;
 
-		if (pci_channel_offline(ep) || !pci_device_is_present(ep) ||
-		    ep->current_state != PCI_D0 || port->current_state != PCI_D0 ||
+		if (!ep->pm_cap || !ep->is_busmaster || pci_channel_offline(ep) ||
+		    !pci_device_is_present(ep) || ep->current_state != PCI_D0 ||
+		    port->current_state != PCI_D0 ||
 		    !pci_wait_for_pending_transaction(ep)) {
 			pcie->m3_failed = true;
 			return -EBUSY;
@@ -3090,22 +3093,76 @@ static void qcom_pcie_complete(struct device *dev)
 		dev_err_ratelimited(dev, "Cannot release PCIe2 CX floor\n");
 }
 
+static int qcom_pcie_m3_restore_ep(struct pci_dev *ep)
+{
+	int ret;
+
+	if (!pci_device_is_present(ep))
+		return -ENODEV;
+
+	ret = pci_set_power_state(ep, PCI_D0);
+	if (ret || ep->current_state != PCI_D0)
+		return ret ?: -EIO;
+
+	pci_restore_state(ep);
+	pci_set_master(ep);
+	return 0;
+}
+
 static int qcom_pcie_m3_poweroff(struct qcom_pcie *pcie)
 {
 	struct dw_pcie *pci = pcie->pci;
-	enum dw_pcie_ltssm state;
-	u16 status;
-	int ret;
+	struct pci_dev *ep = pcie->m3_ep;
+	u16 command, pmcsr, status;
+	int ret, restore;
+	u32 val;
 
 	if (pm_wakeup_pending())
 		return -EBUSY;
 
 	if (!qcom_pcie_link_up(pci) ||
 	    (readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_ALL_LINK_DOWN) ||
-	    pcie_capability_read_word(pcie->m3_ep, PCI_EXP_DEVSTA, &status) ||
-	    (status & PCI_EXP_DEVSTA_TRPND)) {
+	    !ep->state_saved || ep->current_state != PCI_D0) {
 		pcie->m3_failed = true;
 		return -EBUSY;
+	}
+
+	/* A stale L23 indication cannot acknowledge a new request. */
+	if (readl(pcie->parf + PARF_PM_STTS) & PARF_PM_STTS_L23_READY) {
+		pcie->m3_failed = true;
+		return -EIO;
+	}
+
+	/* PCI saved the original command register before we stopped DMA. */
+	pci_clear_master(ep);
+	if (pci_read_config_word(ep, PCI_COMMAND, &command) ||
+	    (command & PCI_COMMAND_MASTER) ||
+	    pcie_capability_read_word(ep, PCI_EXP_DEVSTA, &status) ||
+	    (status & PCI_EXP_DEVSTA_TRPND)) {
+		ret = -EBUSY;
+		goto rollback;
+	}
+
+	/*
+	 * MHI only arms this path if it installed the D3 restriction.
+	 * The endpoint has completed noirq suspend. Keep D3cold disabled
+	 * and allow D3hot only for this explicit transition.
+	 */
+	ep->dev_flags &= ~PCI_DEV_FLAGS_NO_D3;
+	ret = pci_set_power_state(ep, PCI_D3hot);
+	ep->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+	if (ret)
+		goto rollback;
+
+	if (ep->current_state != PCI_D3hot ||
+	    pci_read_config_word(ep, ep->pm_cap + PCI_PM_CTRL, &pmcsr) ||
+	    PCI_POSSIBLE_ERROR(pmcsr) || (pmcsr & PCI_PM_CTRL_STATE_MASK) != PCI_D3hot) {
+		ret = -EIO;
+		goto rollback;
+	}
+	if (pm_wakeup_pending()) {
+		ret = -EBUSY;
+		goto rollback;
 	}
 
 	/* Suppress only the expected link-down event. WAKE# stays armed. */
@@ -3113,25 +3170,35 @@ static int qcom_pcie_m3_poweroff(struct qcom_pcie *pcie)
 	writel(pcie->m3_irq_mask & ~PARF_INT_ALL_LINK_DOWN,
 	       pcie->parf + PARF_INT_ALL_MASK);
 
-	/* Unlike a hotplug slot, the modem must explicitly reach L2. */
 	qcom_pcie_host_pme_turn_off(&pci->pp);
-	ret = read_poll_timeout(qcom_pcie_get_ltssm, state,
-				state == DW_PCIE_LTSSM_L2_IDLE, 100,
-				PCIE_PME_TO_L2_TIMEOUT_US, false, pci);
+	ret = readl_poll_timeout(pcie->parf + PARF_PM_STTS, val,
+				 !PCI_POSSIBLE_ERROR(val) && (val & PARF_PM_STTS_L23_READY),
+				 1000, 100000);
 	if (ret) {
 		writel(pcie->m3_irq_mask, pcie->parf + PARF_INT_ALL_MASK);
-		pcie->m3_failed = true;
-		dev_err(pci->dev, "SDX55 failed to enter L2, LTSSM %#x\n", state);
-		return ret;
+		dev_err(pci->dev, "SDX55 L23 timeout: PM_STTS %#x LTSSM %#x\n",
+			val, qcom_pcie_get_ltssm(pci));
+		goto rollback;
 	}
+
+	dev_info_ratelimited(pci->dev, "SDX55 D3hot, L23 ready: PM_STTS %#x LTSSM %#x\n",
+			     val, qcom_pcie_get_ltssm(pci));
 
 	/* Leave the modem supply on and remove only the host and PHY votes. */
 	udelay(1);
 	pci->pp.skip_pwrctrl_off = true;
 	qcom_pcie_host_deinit(&pci->pp);
 	pci->suspended = true;
-	dev_dbg(pci->dev, "SDX55 entered L2 after M3\n");
 	return 0;
+
+rollback:
+	/* No resume_noirq callback follows a failed suspend_noirq. */
+	restore = qcom_pcie_m3_restore_ep(ep);
+	if (restore || ret != -EBUSY)
+		pcie->m3_failed = true;
+	if (restore)
+		dev_err(pci->dev, "SDX55 D0 rollback failed: %d\n", restore);
+	return restore ?: ret;
 }
 
 static int qcom_pcie_suspend_noirq(struct device *dev)
@@ -3244,11 +3311,11 @@ static int qcom_pcie_m3_restore(struct qcom_pcie *pcie)
 	if (ret)
 		return ret;
 
-	/* The PCI core skips early config restore for D0 devices in s2idle. */
+	/* Restore the bridge windows before accessing the endpoint. */
 	pci_restore_state(port);
-	if (!pci_device_is_present(ep))
-		return -ENODEV;
-	pci_restore_state(ep);
+	ret = qcom_pcie_m3_restore_ep(ep);
+	if (ret)
+		return ret;
 	qcom_pcie_host_post_init(&pci->pp);
 	return 0;
 }
