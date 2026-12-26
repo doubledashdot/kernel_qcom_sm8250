@@ -84,13 +84,9 @@ struct pm8941_pwrkey {
 	const struct pm8941_data *data;
 };
 
-static int pm8941_reboot_notify(struct notifier_block *nb,
-				unsigned long code, void *unused)
+static void pm8941_set_ps_hold(struct pm8941_pwrkey *pwrkey, unsigned int reset_type)
 {
-	struct pm8941_pwrkey *pwrkey = container_of(nb, struct pm8941_pwrkey,
-						    reboot_notifier);
 	unsigned int enable_reg;
-	unsigned int reset_type;
 	int error;
 
 	/* PMICs with revision 0 have the enable bit in same register as ctrl */
@@ -114,20 +110,6 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
 	 */
 	usleep_range(100, 1000);
 
-	switch (code) {
-	case SYS_HALT:
-	case SYS_POWER_OFF:
-		reset_type = PON_PS_HOLD_TYPE_SHUTDOWN;
-		break;
-	case SYS_RESTART:
-	default:
-		if (reboot_mode == REBOOT_WARM)
-			reset_type = PON_PS_HOLD_TYPE_WARM_RESET;
-		else
-			reset_type = PON_PS_HOLD_TYPE_HARD_RESET;
-		break;
-	}
-
 	error = regmap_update_bits(pwrkey->regmap,
 				   pwrkey->baseaddr + PON_PS_HOLD_RST_CTL,
 				   PON_PS_HOLD_TYPE_MASK,
@@ -142,6 +124,57 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
 				   PON_PS_HOLD_ENABLE);
 	if (error)
 		dev_err(pwrkey->dev, "unable to re-set enable: %d\n", error);
+}
+
+/*
+ * Emergency restarts skip the blocking reboot notifiers. Prepare PS_HOLD
+ * while SPMI transfers can sleep, even on the first boot after a hard reset.
+ * The power key and resin share this register. Only the power key sets it.
+ */
+static void pm8941_r8q_arm_reset(struct pm8941_pwrkey *pwrkey)
+{
+	enum reboot_mode mode = panic_reboot_mode;
+	unsigned int ctl;
+	int error;
+
+	if (mode == REBOOT_UNDEFINED)
+		mode = reboot_mode;
+	if (mode != REBOOT_WARM)
+		return;
+
+	error = regmap_read(pwrkey->regmap,
+			    pwrkey->baseaddr + PON_PS_HOLD_RST_CTL, &ctl);
+	if (error) {
+		dev_warn(pwrkey->dev, "Cannot read PS_HOLD type: %d\n", error);
+		return;
+	}
+
+	if ((ctl & PON_PS_HOLD_TYPE_MASK) != PON_PS_HOLD_TYPE_WARM_RESET)
+		pm8941_set_ps_hold(pwrkey, PON_PS_HOLD_TYPE_WARM_RESET);
+}
+
+static int pm8941_reboot_notify(struct notifier_block *nb,
+				unsigned long code, void *unused)
+{
+	struct pm8941_pwrkey *pwrkey = container_of(nb, struct pm8941_pwrkey,
+						    reboot_notifier);
+	unsigned int reset_type;
+
+	switch (code) {
+	case SYS_HALT:
+	case SYS_POWER_OFF:
+		reset_type = PON_PS_HOLD_TYPE_SHUTDOWN;
+		break;
+	case SYS_RESTART:
+	default:
+		if (reboot_mode == REBOOT_WARM)
+			reset_type = PON_PS_HOLD_TYPE_WARM_RESET;
+		else
+			reset_type = PON_PS_HOLD_TYPE_HARD_RESET;
+		break;
+	}
+
+	pm8941_set_ps_hold(pwrkey, reset_type);
 
 	return NOTIFY_DONE;
 }
@@ -402,6 +435,12 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 			return error;
 		}
 	}
+
+	if (IS_BUILTIN(CONFIG_INPUT_PM8941_PWRKEY) &&
+	    pwrkey->data->supports_ps_hold_poff_config &&
+	    pwrkey->data->status_bit == PON_KPDPWR_N_SET &&
+	    of_machine_is_compatible("samsung,r8q"))
+		pm8941_r8q_arm_reset(pwrkey);
 
 	wakeup = pwrkey->data->wakeup_source_default ||
 		of_property_read_bool(pdev->dev.of_node, "wakeup-source");
