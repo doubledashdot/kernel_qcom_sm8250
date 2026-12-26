@@ -681,6 +681,14 @@ int mhi_pm_fast_suspend(struct mhi_controller *cntrl, enum mhi_state *saved);
 int mhi_pm_fast_resume(struct mhi_controller *cntrl, enum mhi_state saved);
 
 /**
+ * mhi_pm_is_fast_suspended - Check for host-only suspend without device MMIO
+ * @cntrl: MHI controller to query
+ *
+ * Return: true if the host is suspended with the device still in M0 or M2.
+ */
+bool mhi_pm_is_fast_suspended(struct mhi_controller *cntrl);
+
+/**
  * mhi_pm_resume - Resume MHI from suspended state
  * @mhi_cntrl: MHI controller
  */
