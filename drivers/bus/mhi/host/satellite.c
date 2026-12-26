@@ -746,9 +746,10 @@ static void mhi_sat_connect_worker(struct work_struct *work)
 
 err:
 	spin_lock_irq(&sat_cntrl->state_lock);
-	if (MHI_SAT_ACTIVE(sat_cntrl))
+	if (MHI_SAT_ACTIVE(sat_cntrl)) {
 		sat_cntrl->state = prev_state;
 		mhi_sat_mark_transition();
+	}
 	spin_unlock_irq(&sat_cntrl->state_lock);
 }
 
