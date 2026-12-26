@@ -31,6 +31,7 @@
 #include <drm/drm_of.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_r8q_splash.h>
 
 #include "drm_sysfb_helper.h"
 
@@ -171,7 +172,7 @@ simplefb_get_format_of(struct drm_device *dev, struct device_node *of_node)
 static struct resource *
 simplefb_get_memory_of(struct drm_device *dev, struct device_node *of_node)
 {
-	struct resource r, *res;
+	struct resource r, reg, *res;
 	int err;
 
 	err = of_reserved_mem_region_to_resource(of_node, 0, &r);
@@ -182,7 +183,9 @@ simplefb_get_memory_of(struct drm_device *dev, struct device_node *of_node)
 	if (!res)
 		return ERR_PTR(-ENOMEM);
 
-	if (of_property_present(of_node, "reg"))
+	if (of_property_present(of_node, "reg") &&
+	    (of_address_to_resource(of_node, 0, &reg) ||
+	     r.start != reg.start || r.end != reg.end))
 		drm_warn(dev, "preferring \"memory-region\" over \"reg\" property\n");
 
 	return res;
@@ -761,7 +764,12 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 			return ERR_PTR(-EINVAL);
 		}
 
-		screen_base = devm_memremap(dev->dev, mem->start, resource_size(mem), MEMREMAP_WC);
+		ret = r8q_splash_prepare(sysfb, mem);
+		if (ret < 0)
+			return ERR_PTR(ret);
+
+		screen_base = devm_memremap(dev->dev, mem->start, resource_size(mem),
+					    ret ? MEMREMAP_WB : MEMREMAP_WC);
 		if (IS_ERR(screen_base))
 			return screen_base;
 
@@ -954,6 +962,7 @@ static void simpledrm_remove(struct platform_device *pdev)
 	struct drm_device *dev = &sdev->sysfb.dev;
 
 	drm_dev_unplug(dev);
+	r8q_splash_detach(&sdev->sysfb);
 }
 
 static const struct of_device_id simpledrm_of_match_table[] = {

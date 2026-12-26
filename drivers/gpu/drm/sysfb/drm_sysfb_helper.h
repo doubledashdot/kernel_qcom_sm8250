@@ -81,6 +81,7 @@ struct drm_sysfb_device {
 
 	/* hardware-framebuffer kernel address */
 	struct iosys_map fb_addr;
+	void (*flush_scanout)(struct drm_sysfb_device *sysfb, int y1, int y2);
 };
 
 static inline struct drm_sysfb_device *to_drm_sysfb_device(struct drm_device *dev)

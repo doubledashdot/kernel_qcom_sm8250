@@ -16,6 +16,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_file.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_r8q_splash.h>
 #include <drm/drm_framebuffer.h>
 
 #include "msm_drv.h"
@@ -1597,6 +1598,11 @@ void dpu_encoder_frame_done_callback(
 
 			dpu_encoder_resource_control(drm_enc,
 					DPU_ENC_RC_EVENT_FRAME_DONE);
+
+			if (dpu_enc->crtc && event == DPU_ENCODER_FRAME_EVENT_DONE &&
+			    dpu_enc->disp_info.intf_type == INTF_DSI &&
+			    dpu_enc->disp_info.is_cmd_mode && dpu_enc->num_phys_encs == 1)
+				drm_r8q_splash_frame_done();
 
 			if (dpu_enc->crtc)
 				dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
