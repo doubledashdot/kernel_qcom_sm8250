@@ -2588,7 +2588,7 @@ static bool r8q_drv_gate_clks = true;
 module_param(r8q_drv_gate_clks, bool, 0600);
 MODULE_PARM_DESC(r8q_drv_gate_clks, "Drop PCIe2 clock votes after the SDX55 DRV ACK");
 
-static bool r8q_drv_gate_phy;
+static bool r8q_drv_gate_phy = true;
 module_param(r8q_drv_gate_phy, bool, 0600);
 MODULE_PARM_DESC(r8q_drv_gate_phy, "Release shared PIPE and CFG AHB votes during r8q DRV");
 
