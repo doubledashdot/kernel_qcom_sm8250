@@ -25,7 +25,8 @@
 #define R8Q_LINK_DISABLE	(PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_CLKPM | \
 				 PCIE_LINK_STATE_L1_1_PCIPM | PCIE_LINK_STATE_L1_2_PCIPM)
 
-static bool r8q_drv_suspend = true;
+/* Keep the link in D0 while the SDX55 acknowledges M3 on r8q. */
+static bool r8q_drv_suspend;
 module_param(r8q_drv_suspend, bool, 0600);
 MODULE_PARM_DESC(r8q_drv_suspend, "Use MHI fast suspend and PCIe DRV on r8q");
 
