@@ -334,6 +334,9 @@ struct qcom_pcie {
 	int global_irq;
 	bool modem_reset;
 	struct pci_dev *drv_ep;
+	struct pci_dev *m3_ep;
+	bool m3_failed;
+	u32 m3_irq_mask;
 	enum pci_bus_speed drv_speed;
 	u16 drv_tls;
 	bool drv_owned;
@@ -2742,6 +2745,30 @@ bool qcom_pcie_drv_arm(struct pci_dev *pdev)
 }
 EXPORT_SYMBOL_GPL(qcom_pcie_drv_arm);
 
+static bool r8q_m3_poweroff;
+module_param(r8q_m3_poweroff, bool, 0600);
+MODULE_PARM_DESC(r8q_m3_poweroff, "Power down PCIe2 after SDX55 M3 on r8q");
+
+/* Device PM keeps the endpoint bound until the host completes resume. */
+void qcom_pcie_m3_arm(struct pci_dev *pdev)
+{
+	struct pci_dev *port = pci_upstream_bridge(pdev);
+	struct qcom_pcie *pcie;
+
+	if (!READ_ONCE(r8q_m3_poweroff) || !port || !port->wake ||
+	    !device_may_wakeup(&port->dev) || !pm_suspend_no_platform() ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    !of_machine_is_compatible("samsung,r8q") || pci_domain_nr(pdev->bus) != 2 ||
+	    pdev->vendor != PCI_VENDOR_ID_QCOM || pdev->device != 0x0306)
+		return;
+
+	pcie = qcom_pcie_drv_host(pdev);
+	if (pcie && pcie->cfg == &cfg_1_9_0 && pcie->global_irq &&
+	    !pcie->drv_ep && !pcie->drv_failed && !pcie->m3_failed && !pcie->cx_held)
+		pcie->m3_ep = pdev;
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_m3_arm);
+
 bool qcom_pcie_drv_disarm(struct pci_dev *pdev, bool failed)
 {
 	struct qcom_pcie *pcie = qcom_pcie_drv_host(pdev);
@@ -2907,6 +2934,28 @@ static int qcom_pcie_suspend_late(struct device *dev)
 	    pci_domain_nr(pcie->pci->pp.bridge->bus) != 2)
 		return 0;
 
+	if (pcie->m3_ep) {
+		ep = pcie->m3_ep;
+		port = pci_upstream_bridge(ep);
+		if (pm_wakeup_pending())
+			return -EBUSY;
+
+		if (pci_channel_offline(ep) || !pci_device_is_present(ep) ||
+		    ep->current_state != PCI_D0 || port->current_state != PCI_D0 ||
+		    !pci_wait_for_pending_transaction(ep)) {
+			pcie->m3_failed = true;
+			return -EBUSY;
+		}
+
+		/* Save both functions before PERST# while config space is live. */
+		ret = pci_save_state(ep);
+		if (!ret)
+			ret = pci_save_state(port);
+		if (ret)
+			pcie->m3_failed = true;
+		return ret;
+	}
+
 	if (!pcie->drv_ep) {
 		if (!qcom_pcie_link_up(pcie->pci))
 			return 0;
@@ -3034,10 +3083,55 @@ static void qcom_pcie_complete(struct device *dev)
 	if (of_device_get_match_data(dev) != &cfg_1_9_0 || !pcie)
 		return;
 
+	pcie->m3_ep = NULL;
 	if (pcie->hold_l0)
 		qcom_pcie_release_l0(pcie);
 	if (pcie->cx_held && qcom_pcie_set_cx_floor(pcie, false))
 		dev_err_ratelimited(dev, "Cannot release PCIe2 CX floor\n");
+}
+
+static int qcom_pcie_m3_poweroff(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	enum dw_pcie_ltssm state;
+	u16 status;
+	int ret;
+
+	if (pm_wakeup_pending())
+		return -EBUSY;
+
+	if (!qcom_pcie_link_up(pci) ||
+	    (readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_ALL_LINK_DOWN) ||
+	    pcie_capability_read_word(pcie->m3_ep, PCI_EXP_DEVSTA, &status) ||
+	    (status & PCI_EXP_DEVSTA_TRPND)) {
+		pcie->m3_failed = true;
+		return -EBUSY;
+	}
+
+	/* Suppress only the expected link-down event. WAKE# stays armed. */
+	pcie->m3_irq_mask = readl(pcie->parf + PARF_INT_ALL_MASK);
+	writel(pcie->m3_irq_mask & ~PARF_INT_ALL_LINK_DOWN,
+	       pcie->parf + PARF_INT_ALL_MASK);
+
+	/* Unlike a hotplug slot, the modem must explicitly reach L2. */
+	qcom_pcie_host_pme_turn_off(&pci->pp);
+	ret = read_poll_timeout(qcom_pcie_get_ltssm, state,
+				state == DW_PCIE_LTSSM_L2_IDLE, 100,
+				PCIE_PME_TO_L2_TIMEOUT_US, false, pci);
+	if (ret) {
+		writel(pcie->m3_irq_mask, pcie->parf + PARF_INT_ALL_MASK);
+		pcie->m3_failed = true;
+		dev_err(pci->dev, "SDX55 failed to enter L2, LTSSM %#x\n", state);
+		return ret;
+	}
+
+	/* Leave the modem supply on and remove only the host and PHY votes. */
+	udelay(1);
+	pci->pp.skip_pwrctrl_off = true;
+	qcom_pcie_host_deinit(&pci->pp);
+	pci->suspended = true;
+	dev_dbg(pci->dev, "SDX55 entered L2 after M3\n");
+	return 0;
 }
 
 static int qcom_pcie_suspend_noirq(struct device *dev)
@@ -3061,7 +3155,10 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		return qcom_pcie_drv_gate(pcie);
 	}
 
-	ret = dw_pcie_suspend_noirq(pcie->pci);
+	if (pcie->m3_ep)
+		ret = qcom_pcie_m3_poweroff(pcie);
+	else
+		ret = dw_pcie_suspend_noirq(pcie->pci);
 	if (ret)
 		return ret;
 
@@ -3110,6 +3207,52 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	return ret;
 }
 
+static int qcom_pcie_m3_restore(struct qcom_pcie *pcie)
+{
+	struct pci_dev *ep = pcie->m3_ep;
+	struct pci_dev *port = pci_upstream_bridge(ep);
+	struct dw_pcie *pci = pcie->pci;
+	int ret;
+
+	/*
+	 * Leave the host powered if link training fails. The PCI core still
+	 * needs to access the root port when it resumes the hierarchy.
+	 */
+	ret = qcom_pcie_host_init(&pci->pp);
+	if (ret)
+		return ret;
+
+	pci->suspended = false;
+	ret = dw_pcie_setup_rc(&pci->pp);
+	if (ret)
+		return ret;
+
+	ret = qcom_pcie_start_link(pci);
+	if (ret)
+		return ret;
+
+	ret = dw_pcie_wait_for_link(pci);
+	if (ret) {
+		qcom_pcie_perst_assert(pcie);
+		qcom_pcie_perst_deassert(pcie);
+		ret = dw_pcie_wait_for_link(pci);
+	}
+
+	/* PARF loses its mask when the controller is reset. */
+	writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
+	writel(pcie->m3_irq_mask, pcie->parf + PARF_INT_ALL_MASK);
+	if (ret)
+		return ret;
+
+	/* The PCI core skips early config restore for D0 devices in s2idle. */
+	pci_restore_state(port);
+	if (!pci_device_is_present(ep))
+		return -ENODEV;
+	pci_restore_state(ep);
+	qcom_pcie_host_post_init(&pci->pp);
+	return 0;
+}
+
 static int qcom_pcie_resume_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -3146,13 +3289,19 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 			goto disable_icc_cpu;
 		}
 
-		/*
-		 * Ignore -ENODEV & -EIO here since it is expected when no
-		 * endpoint is connected to the PCIe link.
-		 */
-		ret = dw_pcie_resume_noirq(pcie->pci);
-		if (ret && ret != -ENODEV && ret != -EIO)
-			goto disable_icc_mem;
+		if (pcie->m3_ep) {
+			ret = qcom_pcie_m3_restore(pcie);
+			if (ret) {
+				pcie->m3_failed = true;
+				dev_err(dev, "SDX55 link restore failed: %d\n", ret);
+				return ret;
+			}
+		} else {
+			/* Empty slots may report -ENODEV or -EIO. */
+			ret = dw_pcie_resume_noirq(pcie->pci);
+			if (ret && ret != -ENODEV && ret != -EIO)
+				goto disable_icc_mem;
+		}
 	} else {
 		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
 			if (pcie->use_pm_opp) {
