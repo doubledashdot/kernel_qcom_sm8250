@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
+#include <soc/qcom/cmd-db.h>
 #include <soc/qcom/rpmh.h>
 #include <soc/qcom/tcs.h>
 
@@ -390,10 +391,50 @@ out:
 }
 EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_commit);
 
+/*
+ * No SM8250 interconnect path owns ALC. On r8q the boot vote (0, 15)
+ * consequently persists even when MC0, SH0 and ACV have gone idle.
+ * Use the platform's active latency index and release it during sleep.
+ */
+static int r8q_bcm_init_alc(struct device *dev)
+{
+	struct tcs_cmd cmd = { .addr = cmd_db_read_addr("ALC") };
+	u32 boot_vote;
+	int ret;
+
+	if (!cmd.addr)
+		return -ENOENT;
+
+	ret = rpmh_read(dev, &cmd);
+	if (ret)
+		return ret;
+
+	boot_vote = cmd.data;
+	if (!(boot_vote & BCM_TCS_CMD_VALID_MASK))
+		return 0;
+
+	/*
+	 * Individual requests survive rpmh_invalidate() on bandwidth changes.
+	 * The active request also supplies the wake value in the RPMh cache.
+	 */
+	cmd.data = BCM_TCS_CMD(1, 1, 12, 0);
+	ret = rpmh_write(dev, RPMH_ACTIVE_ONLY_STATE, &cmd, 1);
+	if (ret)
+		return ret;
+
+	cmd.data = BCM_TCS_CMD(1, 0, 0, 0);
+	ret = rpmh_write(dev, RPMH_SLEEP_STATE, &cmd, 1);
+	if (!ret)
+		dev_info(dev, "ALC boot vote %#x, active index 12, sleep off\n", boot_vote);
+
+	return ret;
+}
+
 static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct bcm_voter *voter;
+	int ret;
 
 	voter = devm_kzalloc_obj(&pdev->dev, *voter);
 	if (!voter)
@@ -408,6 +449,12 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 	mutex_init(&voter->lock);
 	INIT_LIST_HEAD(&voter->commit_list);
 	INIT_LIST_HEAD(&voter->ws_list);
+
+	if (of_machine_is_compatible("samsung,r8q")) {
+		ret = r8q_bcm_init_alc(voter->dev);
+		if (ret)
+			dev_warn(voter->dev, "Failed to set ALC votes: %d\n", ret);
+	}
 
 	mutex_lock(&bcm_voter_lock);
 	list_add_tail(&voter->voter_node, &bcm_voters);
