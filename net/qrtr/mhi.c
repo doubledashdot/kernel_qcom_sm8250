@@ -189,8 +189,7 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 	}
 
 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
-	qdev->channels_retained = mhi_dev->mhi_cntrl->m3_status_lost &&
-				  state == MHI_STATE_M3;
+	qdev->channels_retained = state == MHI_STATE_M3;
 
 	/*
 	 * If the device is in suspend state, then no need for the
@@ -215,7 +214,7 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 		return 0;
 
 	/*
-	 * PERST# can clear MHISTATUS before the controller resumes.
+	 * Link loss or PERST# can invalidate MHISTATUS before resume.
 	 * Don't prepare channels we left running in suspend_late().
 	 */
 	if (qdev->channels_retained) {
