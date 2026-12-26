@@ -507,6 +507,23 @@
 	};
 };
 
+/* Match the board's WLAN votes even when the sequencer only enables rails. */
+&vreg_s4a_1p8 {
+	/delete-property/ regulator-initial-mode;
+	/delete-property/ regulator-allowed-modes;
+	/delete-property/ regulator-allow-set-load;
+};
+
+&vreg_s5a_1p9 {
+	/delete-property/ regulator-initial-mode;
+	regulator-min-microvolt = <2040000>;
+};
+
+/* S6A retains its HPM vote for L5A. S8C can switch modes automatically. */
+&vreg_s8c_1p35 {
+	regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
+};
+
 &pcie2 {
 	eq-presets-8gts = /bits/ 16 <0x5555 0x5555>;
 	msi-map = <0x0 &intc 0x0 0x1000>;
