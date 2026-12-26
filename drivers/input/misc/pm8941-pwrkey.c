@@ -84,8 +84,21 @@ struct pm8941_pwrkey {
 	const struct pm8941_data *data;
 };
 
+static bool pm8941_ps_hold_matches(struct pm8941_pwrkey *pwrkey,
+				   unsigned int enable_reg, unsigned int type)
+{
+	unsigned int ctl, enable;
+
+	if (regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_PS_HOLD_RST_CTL, &ctl) ||
+	    regmap_read(pwrkey->regmap, pwrkey->baseaddr + enable_reg, &enable))
+		return false;
+
+	return (ctl & PON_PS_HOLD_TYPE_MASK) == type && (enable & PON_PS_HOLD_ENABLE);
+}
+
 static void pm8941_set_ps_hold(struct pm8941_pwrkey *pwrkey, unsigned int reset_type)
 {
+	bool r8q = of_machine_is_compatible("samsung,r8q");
 	unsigned int enable_reg;
 	int error;
 
@@ -94,6 +107,10 @@ static void pm8941_set_ps_hold(struct pm8941_pwrkey *pwrkey, unsigned int reset_
 		enable_reg = PON_PS_HOLD_RST_CTL;
 	else
 		enable_reg = PON_PS_HOLD_RST_CTL2;
+
+	/* Both the resin and power key notifiers share PS_HOLD. */
+	if (r8q && pm8941_ps_hold_matches(pwrkey, enable_reg, reset_type))
+		return;
 
 	error = regmap_update_bits(pwrkey->regmap,
 				   pwrkey->baseaddr + enable_reg,
@@ -104,11 +121,8 @@ static void pm8941_set_ps_hold(struct pm8941_pwrkey *pwrkey, unsigned int reset_
 			"unable to clear ps hold reset enable: %d\n",
 			error);
 
-	/*
-	 * Updates of PON_PS_HOLD_ENABLE requires 3 sleep cycles between
-	 * writes.
-	 */
-	usleep_range(100, 1000);
+	/* Allow ten sleep clock cycles plus oscillator tolerance on r8q. */
+	usleep_range(r8q ? 500 : 100, 1000);
 
 	error = regmap_update_bits(pwrkey->regmap,
 				   pwrkey->baseaddr + PON_PS_HOLD_RST_CTL,
@@ -124,6 +138,8 @@ static void pm8941_set_ps_hold(struct pm8941_pwrkey *pwrkey, unsigned int reset_
 				   PON_PS_HOLD_ENABLE);
 	if (error)
 		dev_err(pwrkey->dev, "unable to re-set enable: %d\n", error);
+	else if (r8q && !pm8941_ps_hold_matches(pwrkey, enable_reg, reset_type))
+		dev_warn(pwrkey->dev, "PS_HOLD reset type %u not confirmed\n", reset_type);
 }
 
 /*
@@ -134,22 +150,10 @@ static void pm8941_set_ps_hold(struct pm8941_pwrkey *pwrkey, unsigned int reset_
 static void pm8941_r8q_arm_reset(struct pm8941_pwrkey *pwrkey)
 {
 	enum reboot_mode mode = panic_reboot_mode;
-	unsigned int ctl;
-	int error;
 
 	if (mode == REBOOT_UNDEFINED)
 		mode = reboot_mode;
-	if (mode != REBOOT_WARM)
-		return;
-
-	error = regmap_read(pwrkey->regmap,
-			    pwrkey->baseaddr + PON_PS_HOLD_RST_CTL, &ctl);
-	if (error) {
-		dev_warn(pwrkey->dev, "Cannot read PS_HOLD type: %d\n", error);
-		return;
-	}
-
-	if ((ctl & PON_PS_HOLD_TYPE_MASK) != PON_PS_HOLD_TYPE_WARM_RESET)
+	if (mode == REBOOT_WARM)
 		pm8941_set_ps_hold(pwrkey, PON_PS_HOLD_TYPE_WARM_RESET);
 }
 
