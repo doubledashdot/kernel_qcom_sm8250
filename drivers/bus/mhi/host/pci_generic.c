@@ -1972,6 +1972,13 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 		goto abort_suspend;
 	}
 
+	/* Only a completed device transition can authorize link shutdown. */
+	if (system_sleep && mhi_pdev->r8q && !mhi_cntrl->no_m3 &&
+	    READ_ONCE(mhi_cntrl->dev_state) == MHI_STATE_M3 &&
+	    !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status) &&
+	    !test_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status))
+		qcom_pcie_m3_arm(pdev);
+
 pci_suspend:
 	if (!mhi_pdev->keep_d0) {
 		pci_disable_device(pdev);
@@ -2033,6 +2040,11 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 			mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 		return 0;
 	}
+
+	/* Do not read MHISTATUS through an inaccessible BAR after retraining. */
+	if (mhi_pdev->r8q && !fast &&
+	    (pci_channel_offline(pdev) || !pci_device_is_present(pdev)))
+		goto err_recovery;
 
 	/* Restore the host state before restarting the health check. */
 	if (fast)
