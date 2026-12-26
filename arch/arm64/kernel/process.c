@@ -19,7 +19,6 @@
 #include <linux/mm.h>
 #include <linux/nospec.h>
 #include <linux/of.h>
-#include <linux/panic.h>
 #include <linux/psci.h>
 #include <linux/stddef.h>
 #include <linux/sysctl.h>
@@ -121,14 +120,14 @@ void machine_power_off(void)
 	do_kernel_power_off();
 }
 
-static bool r8q_warm_panic_reset __ro_after_init;
+static bool r8q_prefer_warm_reset __ro_after_init;
 
 static int __init r8q_init_reset(void)
 {
-	r8q_warm_panic_reset = of_machine_is_compatible("samsung,r8q");
+	r8q_prefer_warm_reset = of_machine_is_compatible("samsung,r8q");
 
 	/* A hard PS_HOLD reset loses the ramoops region. */
-	if (r8q_warm_panic_reset && reboot_default)
+	if (r8q_prefer_warm_reset && reboot_default)
 		reboot_mode = REBOOT_WARM;
 
 	return 0;
@@ -151,23 +150,23 @@ void machine_restart(char *cmd)
 	smp_send_stop();
 
 	/*
-	 * The r8q U-Boot EFI reset handler maps both warm and cold resets
-	 * to SYSTEM_RESET. Try to preserve ramoops across a panic before
-	 * falling back to the normal restart path.
+	 * U-Boot on r8q maps EFI_RESET_WARM to SYSTEM_RESET, which can
+	 * discard ramoops. Give SYSTEM_RESET2 and the APSS watchdog a
+	 * chance to reset the board before falling back to SYSTEM_RESET.
+	 * Keep EFI capsule updates on the normal ResetSystem() path.
 	 */
-	if (r8q_warm_panic_reset && panic_in_progress() &&
-	    panic_reboot_mode == REBOOT_UNDEFINED)
-		psci_system_warm_reset();
+	if (r8q_prefer_warm_reset && reboot_mode == REBOOT_WARM &&
+	    !efi_capsule_pending(NULL)) {
+		do_kernel_restart(cmd);
+		mdelay(1000);
+		pr_emerg("Warm restart timed out, falling back to SYSTEM_RESET\n");
+		psci_system_reset();
+	} else {
+		if (efi_enabled(EFI_RUNTIME_SERVICES))
+			efi_reboot(reboot_mode, NULL);
 
-	/*
-	 * UpdateCapsule() depends on the system being reset via
-	 * ResetSystem().
-	 */
-	if (efi_enabled(EFI_RUNTIME_SERVICES))
-		efi_reboot(reboot_mode, NULL);
-
-	/* Now call the architecture specific reboot code. */
-	do_kernel_restart(cmd);
+		do_kernel_restart(cmd);
+	}
 
 	/*
 	 * Whoops - the architecture was unable to reboot.
