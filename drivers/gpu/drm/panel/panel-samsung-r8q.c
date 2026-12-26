@@ -38,6 +38,7 @@
 #include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 
+#define R8Q_HBM_TIMEOUT_MS	3000
 #define S6E3FC3_MAX_BRIGHTNESS	1023
 
 enum r8q_panel_variant {
@@ -74,6 +75,10 @@ struct s6e3fc3 {
 	struct drm_connector *connector;
 	unsigned int refresh_rate;
 	struct mutex bl_lock;
+	struct delayed_work hbm_timeout;
+	bool hbm;
+	bool hbm_registered;
+	u8 restore_retries;
 	bool enabled;
 };
 
@@ -526,6 +531,8 @@ static int panel_r8q_disable(struct drm_panel *panel)
 
 	guard(mutex)(&ctx->bl_lock);
 	ctx->enabled = false;
+	ctx->hbm = false;
+	cancel_delayed_work(&ctx->hbm_timeout);
 
 	/* qcom,mdss-dsi-off-command */
 	if (ctx->variant == R8Q_PANEL_S6E3FC3)
@@ -552,6 +559,8 @@ static int panel_r8q_unprepare(struct drm_panel *panel)
 
 	guard(mutex)(&ctx->bl_lock);
 	ctx->enabled = false;
+	ctx->hbm = false;
+	cancel_delayed_work(&ctx->hbm_timeout);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_disable(ctx->vdd3);
 
@@ -673,6 +682,114 @@ static const struct drm_panel_funcs s6e3fc3_panel_funcs = {
 	.get_modes = panel_r8q_get_modes,
 };
 
+static int panel_r8q_set_hbm(struct s6e3fc3 *ctx, bool enable)
+{
+	u8 control = enable ? 0xe0 : 0x20;
+	u16 level = enable ? S6E3FC3_MAX_BRIGHTNESS : backlight_get_brightness(ctx->bl);
+	int ret, err;
+
+	lockdep_assert_held(&ctx->bl_lock);
+
+	ret = mipi_dsi_dcs_write(ctx->dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+				 &control, sizeof(control));
+	if (ret < 0 && enable)
+		return ret;
+
+	err = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, level);
+	return ret < 0 ? ret : err;
+}
+
+static int panel_r8q_restore_brightness(struct s6e3fc3 *ctx)
+{
+	int ret;
+
+	if (!ctx->hbm)
+		return 0;
+
+	ret = panel_r8q_set_hbm(ctx, false);
+	if (ret < 0) {
+		dev_err_ratelimited(&ctx->dsi->dev, "failed to restore brightness: %d\n", ret);
+		if (ctx->restore_retries++ < 3) {
+			mod_delayed_work(system_wq, &ctx->hbm_timeout, msecs_to_jiffies(250));
+			return ret;
+		}
+	}
+
+	ctx->hbm = false;
+	cancel_delayed_work(&ctx->hbm_timeout);
+
+	return ret;
+}
+
+static void panel_r8q_hbm_timeout(struct work_struct *work)
+{
+	struct s6e3fc3 *ctx = container_of(to_delayed_work(work), struct s6e3fc3,
+					  hbm_timeout);
+
+	guard(mutex)(&ctx->bl_lock);
+	if (ctx->enabled && ctx->hbm && !delayed_work_pending(&ctx->hbm_timeout))
+		panel_r8q_restore_brightness(ctx);
+}
+
+static ssize_t local_hbm_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct s6e3fc3 *ctx = bl_get_data(to_backlight_device(dev));
+
+	guard(mutex)(&ctx->bl_lock);
+	return sysfs_emit(buf, "%d\n", ctx->hbm);
+}
+
+static ssize_t local_hbm_mode_store(struct device *dev, struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct s6e3fc3 *ctx = bl_get_data(to_backlight_device(dev));
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&ctx->bl_lock);
+	if (!enable) {
+		ret = panel_r8q_restore_brightness(ctx);
+		if (ret < 0)
+			return ret;
+		return count;
+	}
+
+	if (!ctx->enabled || !backlight_get_brightness(ctx->bl))
+		return -EBUSY;
+
+	if (!ctx->hbm) {
+		ctx->hbm = true;
+		ctx->restore_retries = 0;
+		ret = panel_r8q_set_hbm(ctx, true);
+		if (ret < 0) {
+			panel_r8q_restore_brightness(ctx);
+			return ret;
+		}
+	}
+
+	mod_delayed_work(system_wq, &ctx->hbm_timeout, msecs_to_jiffies(R8Q_HBM_TIMEOUT_MS));
+	return count;
+}
+static DEVICE_ATTR_RW(local_hbm_mode);
+
+static ssize_t local_hbm_max_timeout_show(struct device *dev, struct device_attribute *attr,
+					  char *buf)
+{
+	return sysfs_emit(buf, "%u\n", R8Q_HBM_TIMEOUT_MS);
+}
+static DEVICE_ATTR_RO(local_hbm_max_timeout);
+
+static struct attribute *panel_r8q_hbm_attrs[] = {
+	&dev_attr_local_hbm_mode.attr,
+	&dev_attr_local_hbm_max_timeout.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(panel_r8q_hbm);
+
 static int panel_r8q_bl_update_status(struct backlight_device *bl)
 {
 	struct s6e3fc3 *ctx = bl_get_data(bl);
@@ -684,6 +801,9 @@ static int panel_r8q_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	brightness = backlight_get_brightness(bl);
+	if (ctx->hbm)
+		return brightness ? 0 : panel_r8q_restore_brightness(ctx);
+
 	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
 	if (brightness && (ret == -ETIMEDOUT || ret == -EIO || ret == -EAGAIN)) {
 		usleep_range(17000, 18000);
@@ -749,6 +869,8 @@ static int panel_r8q_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->bl), "failed to register backlight\n");
 	ctx->panel.backlight = ctx->bl;
 
+	INIT_DELAYED_WORK(&ctx->hbm_timeout, panel_r8q_hbm_timeout);
+
 	if (ctx->desc->has_dsc) {
 		ctx->dsc.dsc_version_major = 1;
 		ctx->dsc.dsc_version_minor = 1;
@@ -770,6 +892,11 @@ static int panel_r8q_probe(struct mipi_dsi_device *dsi)
 		return ret;
 	}
 
+	ret = sysfs_create_groups(&ctx->bl->dev.kobj, panel_r8q_hbm_groups);
+	ctx->hbm_registered = !ret;
+	if (ret)
+		dev_warn(dev, "failed to register fingerprint brightness controls: %d\n", ret);
+
 	return 0;
 }
 
@@ -777,6 +904,16 @@ static void panel_r8q_remove(struct mipi_dsi_device *dsi)
 {
 	struct s6e3fc3 *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
+
+	if (ctx->hbm_registered)
+		sysfs_remove_groups(&ctx->bl->dev.kobj, panel_r8q_hbm_groups);
+	scoped_guard(mutex, &ctx->bl_lock) {
+		if (ctx->hbm)
+			panel_r8q_set_hbm(ctx, false);
+		ctx->hbm = false;
+		ctx->enabled = false;
+	}
+	cancel_delayed_work_sync(&ctx->hbm_timeout);
 
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
