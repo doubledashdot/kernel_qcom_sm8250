@@ -81,7 +81,8 @@ config QCOM_QSEECOM_UEFISECAPP
 
 config QCOM_QSEECOM_USER
 	tristate "Qualcomm QSEECOM /dev/qseecom userspace interface"
-	depends on QCOM_QSEECOM && DMA_SHARED_BUFFER && OF
+	depends on QCOM_QSEECOM && DMA_SHARED_BUFFER && OF && ARM64 && m
+	depends on QCOM_TZMEM_MODE_SHMBRIDGE
 	select FW_LOADER
 	help
 	  Exposes /dev/qseecom backed by mainline qcom_scm and DMA-BUF shared

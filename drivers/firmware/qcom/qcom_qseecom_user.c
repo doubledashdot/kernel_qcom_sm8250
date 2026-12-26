@@ -302,6 +302,10 @@ static int qsee_dmabuf_get(struct qsee_device *qdev, int fd, bool need_vmap,
 		if (ret)
 			goto err;
 		buf->mapped = true;
+		if (buf->map.is_iomem) {
+			ret = -EINVAL;
+			goto err;
+		}
 	}
 
 	ret = qcom_tzmem_shm_bridge_create(buf->phys, PAGE_ALIGN(buf->size),
@@ -459,6 +463,10 @@ static int qsee_load_service_fw(struct qsee_device *qdev, const char *name)
 		return -EINVAL;
 	}
 
+	if (!phnum || phnum > 100 || mdt_fw->size > SZ_32M) {
+		release_firmware(mdt_fw);
+		return -EINVAL;
+	}
 	mdt_len = mdt_fw->size;
 	total_len = mdt_len;
 
@@ -468,6 +476,11 @@ static int qsee_load_service_fw(struct qsee_device *qdev, const char *name)
 		snprintf(fw_path, sizeof(fw_path), "%s%s.b%02u",
 			 prefix, name, i);
 		if (!firmware_request_nowarn(&seg, fw_path, qdev->dev)) {
+			if (seg->size > SZ_32M - total_len) {
+				release_firmware(seg);
+				release_firmware(mdt_fw);
+				return -EFBIG;
+			}
 			total_len += seg->size;
 			release_firmware(seg);
 		}
@@ -491,10 +504,20 @@ static int qsee_load_service_fw(struct qsee_device *qdev, const char *name)
 		snprintf(fw_path, sizeof(fw_path), "%s%s.b%02u",
 			 prefix, name, i);
 		if (!firmware_request_nowarn(&seg, fw_path, qdev->dev)) {
+			if (seg->size > total_len - (p - buf)) {
+				release_firmware(seg);
+				qcom_tzmem_free(buf);
+				return -EINVAL;
+			}
 			memcpy(p, seg->data, seg->size);
 			p += seg->size;
 			release_firmware(seg);
 		}
+	}
+
+	if (p - buf != total_len) {
+		qcom_tzmem_free(buf);
+		return -EINVAL;
 	}
 
 	pa = qcom_tzmem_to_phys(buf);
@@ -660,7 +683,9 @@ static int qsee_ioctl_load_app(struct qsee_fd_ctx *ctx, void __user *argp)
 		if (ret)
 			return ret;
 
-		if (req.mdt_len > img_buf.size || req.img_len > img_buf.size) {
+		if (!req.img_len || !req.mdt_len || req.mdt_len > img_buf.size ||
+		    req.img_len > img_buf.size || req.img_len > SZ_32M ||
+		    req.mdt_len > SZ_32M - req.img_len) {
 			qsee_dmabuf_put(qdev, &img_buf);
 			return -EINVAL;
 		}
@@ -814,8 +839,13 @@ static int qsee_patch_modfds(struct qsee_device *qdev,
 
 			memcpy(base + off, &pa, sizeof(pa));
 		} else {
-			u32 pa = (u32)out_bufs[count].phys;
+			u32 pa = lower_32_bits(out_bufs[count].phys);
 
+			if (upper_32_bits(out_bufs[count].phys)) {
+				qsee_dmabuf_put(qdev, &out_bufs[count]);
+				ret = -ERANGE;
+				goto err;
+			}
 			memcpy(base + off, &pa, sizeof(pa));
 		}
 		count++;
@@ -1252,13 +1282,6 @@ static int qsee_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *np;
 
-	np = of_find_compatible_node(NULL, NULL, "qcom,scm");
-	if (!np || !of_property_read_bool(np, "qcom,appsbl-qseecom-support")) {
-		of_node_put(np);
-		return -ENODEV;
-	}
-	of_node_put(np);
-
 	struct qcom_tzmem_pool_config pool_cfg = {
 		.initial_size = SZ_1M,
 		.policy = QCOM_TZMEM_POLICY_ON_DEMAND,
@@ -1267,6 +1290,20 @@ static int qsee_probe(struct platform_device *pdev)
 	struct qsee_device *qdev;
 	struct resource *res;
 	int ret;
+
+	if (!of_machine_is_compatible("samsung,r8q"))
+		return -ENODEV;
+
+	np = of_find_compatible_node(NULL, NULL, "qcom,scm");
+	if (!np || !of_property_read_bool(np, "qcom,appsbl-qseecom-support")) {
+		of_node_put(np);
+		return -ENODEV;
+	}
+	of_node_put(np);
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res || res->start != 0x82400000 || resource_size(res) != 0x3a00000)
+		return dev_err_probe(dev, -EINVAL, "invalid secure app region\n");
 
 	qdev = devm_kzalloc(dev, sizeof(*qdev), GFP_KERNEL);
 	if (!qdev)
@@ -1293,8 +1330,7 @@ static int qsee_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(qdev->tzmem_pool),
 				     "failed to create tzmem pool\n");
 
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (res) {
+	{
 		u64 args[2] = { res->start, resource_size(res) };
 		u64 scm_res = 0, scm_type = 0, scm_data = 0;
 
@@ -1305,10 +1341,11 @@ static int qsee_probe(struct platform_device *pdev)
 							      QCOM_SCM_VAL),
 						args, 2,
 						&scm_res, &scm_type, &scm_data);
-		dev_info(dev, "secapp-region %pR notify: ret=%d res=0x%llx\n",
-			 res, ret, scm_res);
+		if (ret || scm_res != QSEE_RESULT_SUCCESS)
+			return dev_err_probe(dev, ret ?: -EIO, "secure app region rejected\n");
 	}
 
+	qdev->misc.mode = 0600;
 	qdev->misc.minor = MISC_DYNAMIC_MINOR;
 	qdev->misc.name = QSEECOM_DEV_NAME;
 	qdev->misc.fops = &qsee_fops;
@@ -1333,12 +1370,12 @@ static const struct of_device_id qsee_of_match[] = {
 	{ .compatible = "qcom,qseecom" },
 	{ /* sentinel */ }
 };
-MODULE_DEVICE_TABLE(of, qsee_of_match);
 
 static struct platform_driver qsee_driver = {
 	.probe	= qsee_probe,
 	.remove	= qsee_remove,
 	.driver	= {
+		.suppress_bind_attrs = true,
 		.name		= "qcom-qseecom-user",
 		.of_match_table	= qsee_of_match,
 	},
