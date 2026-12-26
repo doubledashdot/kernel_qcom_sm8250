@@ -2674,6 +2674,10 @@ static int qcom_pcie_drv_ungate(struct qcom_pcie *pcie)
 		}
 	}
 
+	/* Both the PHY and PIPE depend on the host clocks being available. */
+	if (err)
+		goto out;
+
 	if (pcie->drv_phy_retained) {
 		ret = qcom_pcie_drv_phy_notify(pcie, PHY_PCIE_RETENTION_EXIT);
 		if (ret)
