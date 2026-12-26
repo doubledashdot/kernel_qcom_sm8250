@@ -499,6 +499,14 @@
 	mbi-ranges = <864 32>;
 };
 
+&spmi_bus {
+	modem_reset: reset-controller@8 {
+		compatible = "qcom,pmx55-modem-reset";
+		reg = <8 SPMI_USID>;
+		#reset-cells = <1>;
+	};
+};
+
 &pcie2 {
 	eq-presets-8gts = /bits/ 16 <0x5555 0x5555>;
 	msi-map = <0x0 &intc 0x0 0x1000>;
@@ -507,6 +515,9 @@
 	status = "okay";
 
 	pcie@0 {
+		resets = <&modem_reset 0>;
+		reset-names = "modem";
+
 		/* SDX55M drops the link on ASPM L0s/L1 entry. */
 		aspm-no-l0s;
 		aspm-no-l1;
