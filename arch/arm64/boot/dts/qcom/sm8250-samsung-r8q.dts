@@ -535,9 +535,8 @@
 		resets = <&modem_reset 0>;
 		reset-names = "modem";
 
-		/* SDX55M drops the link on ASPM L0s/L1 entry. */
+		/* Allow the SDX55 to release CLKREQ# in L1.2 during DRV. */
 		aspm-no-l0s;
-		aspm-no-l1;
 	};
 };
 
