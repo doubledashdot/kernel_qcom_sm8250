@@ -59,7 +59,6 @@
 #define SENSOR_STATUS_OK		1
 
 struct gw9558_data {
-	struct device *dev;
 	struct miscdevice misc;
 	struct class *fp_class;
 	struct device *fp_dev;
@@ -105,7 +104,7 @@ static void gw9558_reset_locked(struct gw9558_data *gw)
 {
 	lockdep_assert_held(&gw->lock);
 
-	if (!gw->reset_gpio)
+	if (!gw->ldo_on)
 		return;
 
 	gpiod_set_value_cansleep(gw->reset_gpio, 0);
@@ -135,7 +134,7 @@ static ssize_t bfs_values_show(struct device *dev,
 {
 	struct gw9558_data *gw = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "\"FP_SPICLK\":\"%u\"\n", gw->spi_speed);
+	return sysfs_emit(buf, "\"FP_SPICLK\":\"%u\"\n", READ_ONCE(gw->spi_speed));
 }
 static DEVICE_ATTR_RO(bfs_values);
 
@@ -144,7 +143,7 @@ static ssize_t type_check_show(struct device *dev,
 {
 	struct gw9558_data *gw = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%d\n", gw->sensor_type);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(gw->sensor_type));
 }
 static DEVICE_ATTR_RO(type_check);
 
@@ -176,7 +175,7 @@ static ssize_t resetcnt_show(struct device *dev,
 {
 	struct gw9558_data *gw = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%u\n", gw->reset_count);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(gw->reset_count));
 }
 
 static ssize_t resetcnt_store(struct device *dev,
@@ -366,13 +365,12 @@ static int gw9558_probe(struct platform_device *pdev)
 	if (!gw)
 		return -ENOMEM;
 
-	gw->dev = dev;
 	gw->spi_speed = GW9558_DEFAULT_SPI_SPEED;
 	gw->sensor_type = SENSOR_STATUS_UNKNOWN;
 	mutex_init(&gw->lock);
 	platform_set_drvdata(pdev, gw);
 
-	gw->pwr_gpio = devm_gpiod_get_optional(dev, "power", GPIOD_OUT_LOW);
+	gw->pwr_gpio = devm_gpiod_get(dev, "power", GPIOD_OUT_LOW);
 	if (IS_ERR(gw->pwr_gpio))
 		return dev_err_probe(dev, PTR_ERR(gw->pwr_gpio),
 				     "failed to get power-gpios\n");
@@ -394,20 +392,9 @@ static int gw9558_probe(struct platform_device *pdev)
 
 	gw->ws = wakeup_source_register(dev, "gw9558_wake_lock");
 
-	gw->misc.minor = MISC_DYNAMIC_MINOR;
-	gw->misc.name = GW9558_DEV_NAME;
-	gw->misc.fops = &gw9558_fops;
-	ret = misc_register(&gw->misc);
-	if (ret) {
-		wakeup_source_unregister(gw->ws);
-		return dev_err_probe(dev, ret, "failed to register /dev/%s\n",
-				     GW9558_DEV_NAME);
-	}
-
 	gw->fp_class = class_create(GW9558_CLASS_NAME);
 	if (IS_ERR(gw->fp_class)) {
 		ret = PTR_ERR(gw->fp_class);
-		misc_deregister(&gw->misc);
 		wakeup_source_unregister(gw->ws);
 		return dev_err_probe(dev, ret, "failed to create %s class\n",
 				     GW9558_CLASS_NAME);
@@ -418,9 +405,20 @@ static int gw9558_probe(struct platform_device *pdev)
 	if (IS_ERR(gw->fp_dev)) {
 		ret = PTR_ERR(gw->fp_dev);
 		class_destroy(gw->fp_class);
-		misc_deregister(&gw->misc);
 		wakeup_source_unregister(gw->ws);
 		return dev_err_probe(dev, ret, "failed to create sysfs device\n");
+	}
+
+	gw->misc.minor = MISC_DYNAMIC_MINOR;
+	gw->misc.name = GW9558_DEV_NAME;
+	gw->misc.fops = &gw9558_fops;
+	ret = misc_register(&gw->misc);
+	if (ret) {
+		device_destroy(gw->fp_class, 0);
+		class_destroy(gw->fp_class);
+		wakeup_source_unregister(gw->ws);
+		return dev_err_probe(dev, ret, "failed to register /dev/%s\n",
+				     GW9558_DEV_NAME);
 	}
 
 	dev_info(dev, "Goodix %s AP fingerprint driver registered (/dev/%s)\n",
@@ -454,6 +452,7 @@ static struct platform_driver gw9558_driver = {
 	.probe	= gw9558_probe,
 	.remove	= gw9558_remove,
 	.driver	= {
+		.suppress_bind_attrs = true,
 		.name		= "goodix-gw9558",
 		.of_match_table	= gw9558_of_match,
 	},
