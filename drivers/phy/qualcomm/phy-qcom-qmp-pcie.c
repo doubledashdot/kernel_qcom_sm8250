@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/phy/pcie.h>
@@ -5728,6 +5729,43 @@ static void qmp_pcie_init_registers(struct qmp_pcie *qmp, const struct qmp_phy_c
 	qmp_configure(qmp->dev, ln_shrd, tbls->ln_shrd, tbls->ln_shrd_num);
 }
 
+/*
+ * On r8q both PCIe PHYs share the REFGEN mux. Gen3 needs GPLL0 / 6,
+ * but the modem handed to DRV at Gen1 can run from the active-only XO.
+ * Serialize the last release with either PHY returning to full speed.
+ */
+static DEFINE_MUTEX(r8q_refgen_lock);
+static unsigned int r8q_refgen_users;
+
+static int qmp_pcie_refgen_vote(struct qmp_pcie *qmp, bool active)
+{
+	struct clk *refgen;
+	int i, ret = 0;
+
+	if (!of_machine_is_compatible("samsung,r8q"))
+		return 0;
+
+	i = match_string(qmp_pciephy_clk_l, ARRAY_SIZE(qmp_pciephy_clk_l), "refgen");
+	if (i < 0 || !qmp->clks[i].clk)
+		return -ENODEV;
+
+	refgen = qmp->clks[i].clk;
+	mutex_lock(&r8q_refgen_lock);
+	if (active) {
+		if (!r8q_refgen_users)
+			ret = clk_set_rate(refgen, 100000000);
+		if (!ret)
+			r8q_refgen_users++;
+	} else if (!--r8q_refgen_users) {
+		/* Keeping the higher rate is safe if the mux cannot switch. */
+		if (clk_set_rate(refgen, 19200000))
+			dev_warn_ratelimited(qmp->dev, "Cannot lower REFGEN rate\n");
+	}
+	mutex_unlock(&r8q_refgen_lock);
+
+	return ret;
+}
+
 static int qmp_pcie_init(struct phy *phy)
 {
 	struct qmp_pcie *qmp = phy_get_drvdata(phy);
@@ -5787,9 +5825,15 @@ static int qmp_pcie_init(struct phy *phy)
 		}
 	}
 
-	ret = clk_bulk_prepare_enable(ARRAY_SIZE(qmp_pciephy_clk_l), qmp->clks);
+	ret = qmp_pcie_refgen_vote(qmp, true);
 	if (ret)
 		goto err_assert_reset;
+
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(qmp_pciephy_clk_l), qmp->clks);
+	if (ret) {
+		qmp_pcie_refgen_vote(qmp, false);
+		goto err_assert_reset;
+	}
 
 	return 0;
 
@@ -5812,6 +5856,7 @@ static int qmp_pcie_exit(struct phy *phy)
 	else
 		reset_control_bulk_assert(cfg->num_resets, qmp->resets);
 
+	qmp_pcie_refgen_vote(qmp, false);
 	clk_bulk_disable_unprepare(ARRAY_SIZE(qmp_pciephy_clk_l), qmp->clks);
 
 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
@@ -5947,7 +5992,7 @@ static int qmp_pcie_enable(struct phy *phy)
 static int qmp_pcie_notify_state(struct phy *phy, union phy_notify state)
 {
 	struct qmp_pcie *qmp = phy_get_drvdata(phy);
-	struct clk_bulk_data shared[2];
+	struct clk_bulk_data shared[3];
 	int i, ret;
 
 	if (qmp->mode != PHY_MODE_PCIE_RC ||
@@ -5958,21 +6003,31 @@ static int qmp_pcie_notify_state(struct phy *phy, union phy_notify state)
 	if (i < 0 || !qmp->clks[i].clk || !qmp->pipe_clks[0].clk)
 		return -ENODEV;
 
+	shared[1] = qmp->clks[i];
+	shared[2] = qmp->pipe_clks[0];
+	i = match_string(qmp_pciephy_clk_l, ARRAY_SIZE(qmp_pciephy_clk_l), "aux");
+	if (i < 0 || !qmp->clks[i].clk)
+		return -ENODEV;
 	shared[0] = qmp->clks[i];
-	shared[1] = qmp->pipe_clks[0];
 
 	switch (state.pcie_state) {
 	case PHY_PCIE_RETENTION_ENTER:
 		if (!qmp->retained) {
-			clk_bulk_disable(ARRAY_SIZE(shared), shared);
+			clk_bulk_disable_unprepare(ARRAY_SIZE(shared), shared);
+			qmp_pcie_refgen_vote(qmp, false);
 			qmp->retained = true;
 		}
 		return 0;
 	case PHY_PCIE_RETENTION_EXIT:
 		if (!qmp->retained)
 			return 0;
-		ret = clk_bulk_enable(ARRAY_SIZE(shared), shared);
-		if (!ret)
+		ret = qmp_pcie_refgen_vote(qmp, true);
+		if (ret)
+			return ret;
+		ret = clk_bulk_prepare_enable(ARRAY_SIZE(shared), shared);
+		if (ret)
+			qmp_pcie_refgen_vote(qmp, false);
+		else
 			qmp->retained = false;
 		return ret;
 	default:

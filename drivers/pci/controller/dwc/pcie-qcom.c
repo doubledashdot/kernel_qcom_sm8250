@@ -2643,7 +2643,7 @@ static int qcom_pcie_drv_gate(struct qcom_pcie *pcie)
 	}
 
 	for (i = ARRAY_SIZE(qcom_drv_clk_names) - 1; i >= 0; i--)
-		clk_disable(qcom_pcie_drv_clk(pcie, qcom_drv_clk_names[i]));
+		clk_disable_unprepare(qcom_pcie_drv_clk(pcie, qcom_drv_clk_names[i]));
 	pcie->drv_clks_off = true;
 	return 0;
 }
@@ -2659,9 +2659,9 @@ static int qcom_pcie_drv_ungate(struct qcom_pcie *pcie)
 		const char *name = qcom_drv_clk_names[i];
 		struct clk *clk = qcom_pcie_drv_clk(pcie, name);
 
-		ret = clk_enable(clk);
+		ret = clk_prepare_enable(clk);
 		if (ret)
-			ret = clk_enable(clk);
+			ret = clk_prepare_enable(clk);
 		if (ret) {
 			dev_err(pcie->pci->dev, "Cannot restore %s clock (%d)\n", name, ret);
 			err = ret;
