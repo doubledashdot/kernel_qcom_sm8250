@@ -5987,7 +5987,7 @@ static int qmp_pcie_enable(struct phy *phy)
 /*
  * On SM8250 the modem PHY and host vote for the same PIPE and CFG AHB
  * branches. Keep the PLL, reference and supplies up during a firmware
- * handoff. The host holds both clocks while this callback runs.
+ * handoff. The host holds CFG AHB and leaves PIPE sequencing to us.
  */
 static int qmp_pcie_notify_state(struct phy *phy, union phy_notify state)
 {
