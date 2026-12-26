@@ -306,22 +306,25 @@ static int get_set_conduit_method(const struct device_node *np)
 	return 0;
 }
 
-/* Return to the caller if firmware cannot perform a warm reset. */
-void psci_system_warm_reset(void)
+void psci_system_reset(void)
 {
-	if (psci_system_reset2_supported)
-		/* Architectural SYSTEM_WARM_RESET, no cookie. */
-		invoke_psci_fn(PSCI_FN_NATIVE(1_1, SYSTEM_RESET2), 0, 0, 0);
+	if (invoke_psci_fn)
+		invoke_psci_fn(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0);
 }
 
 static int psci_sys_reset(struct notifier_block *nb, unsigned long action,
 			  void *data)
 {
+	int ret;
+
 	if ((reboot_mode == REBOOT_WARM || reboot_mode == REBOOT_SOFT) &&
-	    psci_system_reset2_supported)
-		psci_system_warm_reset();
-	else
-		invoke_psci_fn(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0);
+	    psci_system_reset2_supported) {
+		/* Architectural SYSTEM_WARM_RESET, no cookie. */
+		ret = invoke_psci_fn(PSCI_FN_NATIVE(1_1, SYSTEM_RESET2), 0, 0, 0);
+		pr_emerg("SYSTEM_RESET2 returned %d, trying other restart handlers\n", ret);
+	} else {
+		psci_system_reset();
+	}
 
 	return NOTIFY_DONE;
 }
@@ -567,6 +570,9 @@ static void __init psci_init_system_reset2(void)
 
 	if (ret != PSCI_RET_NOT_SUPPORTED)
 		psci_system_reset2_supported = true;
+
+	if (of_machine_is_compatible("samsung,r8q"))
+		pr_info("SYSTEM_RESET2 feature query returned %d\n", ret);
 }
 
 static void __init psci_init_system_off2(void)
