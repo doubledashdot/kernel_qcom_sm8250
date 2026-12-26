@@ -1119,9 +1119,15 @@
 
 /*
  * Display: mainline msm-drm (DPU 6.0 + DSI0 + 7nm PHY) driving the panel
- * directly.
+ * directly. Keep the splash reserved but in the linear map until DSI
+ * takes over.
  */
+&cont_splash_mem {
+	/delete-property/ no-map;
+};
+
 &framebuffer {
+	memory-region = <&cont_splash_mem>;
 	/delete-property/ power-domains;
 };
 
