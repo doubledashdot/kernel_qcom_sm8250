@@ -21,7 +21,7 @@
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
-static bool r8q_drv_suspend;
+static bool r8q_drv_suspend = true;
 module_param(r8q_drv_suspend, bool, 0600);
 MODULE_PARM_DESC(r8q_drv_suspend, "Use MHI fast suspend and PCIe DRV on r8q");
 
