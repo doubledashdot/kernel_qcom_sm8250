@@ -19,6 +19,12 @@
 		serial0 = &uart6;
 	};
 
+	fingerprint {
+		compatible = "goodix,gw9558";
+		power-gpios = <&tlmm 67 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+	};
+
 	reserved-memory {
 		hdm_mem: memory@9fb00000 {
 			reg = <0x0 0x9fb00000 0x0 0x1000>;
