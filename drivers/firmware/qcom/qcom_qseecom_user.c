@@ -51,7 +51,6 @@
 #define QSEE_CMD_APP_START		0x01
 #define QSEE_CMD_APP_SHUTDOWN		0x02
 #define QSEE_CMD_APP_LOOKUP		0x03
-#define QSEE_CMD_APP_REGION_NOTIFY	0x05
 #define QSEE_CMD_LOAD_SERV_IMAGE	0x07
 #define QSEE_CMD_UNLOAD_SERV_IMAGE	0x08
 
@@ -1294,6 +1293,7 @@ static int qsee_probe(struct platform_device *pdev)
 	if (!of_machine_is_compatible("samsung,r8q"))
 		return -ENODEV;
 
+	/* ABL already registered the secure app region on these boards. */
 	np = of_find_compatible_node(NULL, NULL, "qcom,scm");
 	if (!np || !of_property_read_bool(np, "qcom,appsbl-qseecom-support")) {
 		of_node_put(np);
@@ -1329,21 +1329,6 @@ static int qsee_probe(struct platform_device *pdev)
 	if (IS_ERR(qdev->tzmem_pool))
 		return dev_err_probe(dev, PTR_ERR(qdev->tzmem_pool),
 				     "failed to create tzmem pool\n");
-
-	{
-		u64 args[2] = { res->start, resource_size(res) };
-		u64 scm_res = 0, scm_type = 0, scm_data = 0;
-
-		ret = qcom_scm_qseecom_raw_call(QSEE_OWNER_QSEE_OS,
-						QSEE_SVC_APP_MGR,
-						QSEE_CMD_APP_REGION_NOTIFY,
-						QCOM_SCM_ARGS(2, QCOM_SCM_RW,
-							      QCOM_SCM_VAL),
-						args, 2,
-						&scm_res, &scm_type, &scm_data);
-		if (ret || scm_res != QSEE_RESULT_SUCCESS)
-			return dev_err_probe(dev, ret ?: -EIO, "secure app region rejected\n");
-	}
 
 	qdev->misc.mode = 0600;
 	qdev->misc.minor = MISC_DYNAMIC_MINOR;
