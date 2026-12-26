@@ -95,6 +95,8 @@ struct msm_dsi_dphy_timing {
 #define DSI_LANE_MAX			5
 
 struct msm_dsi_phy {
+	struct clk *iface_clk;
+	bool iface_prepared;
 	struct platform_device *pdev;
 	void __iomem *base;
 	void __iomem *pll_base;

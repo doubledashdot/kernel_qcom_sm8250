@@ -3,6 +3,7 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/platform_device.h>
 #include <linux/pm_clock.h>
@@ -610,6 +611,51 @@ static int dsi_phy_get_id(struct msm_dsi_phy *phy)
 	return -EINVAL;
 }
 
+static void dsi_phy_unprepare_iface(void *data)
+{
+	struct msm_dsi_phy *phy = data;
+
+	if (phy->iface_prepared) {
+		clk_unprepare(phy->iface_clk);
+		phy->iface_prepared = false;
+	}
+}
+
+static int dsi_phy_prepare_iface(struct msm_dsi_phy *phy)
+{
+	int ret;
+
+	ret = clk_prepare(phy->iface_clk);
+	if (!ret)
+		phy->iface_prepared = true;
+
+	return ret;
+}
+
+static int dsi_phy_init_iface(struct device *dev, struct msm_dsi_phy *phy)
+{
+	int ret;
+
+	if (!of_machine_is_compatible("samsung,r8q")) {
+		ret = devm_pm_clk_create(dev);
+		if (ret)
+			return ret;
+
+		return pm_clk_add(dev, "iface");
+	}
+
+	phy->iface_clk = devm_clk_get(dev, "iface");
+	if (IS_ERR(phy->iface_clk))
+		return PTR_ERR(phy->iface_clk);
+
+	ret = dsi_phy_prepare_iface(phy);
+	if (ret)
+		return ret;
+
+	dev_pm_set_driver_flags(dev, DPM_FLAG_NO_DIRECT_COMPLETE);
+	return devm_add_action_or_reset(dev, dsi_phy_unprepare_iface, phy);
+}
+
 static int dsi_phy_driver_probe(struct platform_device *pdev)
 {
 	struct msm_dsi_phy *phy;
@@ -682,17 +728,13 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, phy);
 
+	ret = dsi_phy_init_iface(dev, phy);
+	if (ret)
+		return dev_err_probe(dev, ret, "Unable to get iface clk\n");
+
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
-
-	ret = devm_pm_clk_create(dev);
-	if (ret)
-		return ret;
-
-	ret = pm_clk_add(dev, "iface");
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "Unable to get iface clk\n");
 
 	if (phy->cfg->ops.pll_init) {
 		ret = phy->cfg->ops.pll_init(phy);
@@ -710,8 +752,61 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int dsi_phy_runtime_suspend(struct device *dev)
+{
+	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
+
+#ifdef CONFIG_PM_CLK
+	if (!phy->iface_clk)
+		return pm_clk_suspend(dev);
+#endif
+
+	clk_disable(phy->iface_clk);
+	return 0;
+}
+
+static int dsi_phy_runtime_resume(struct device *dev)
+{
+	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
+
+#ifdef CONFIG_PM_CLK
+	if (!phy->iface_clk)
+		return pm_clk_resume(dev);
+#endif
+	if (!phy->iface_prepared)
+		return -EIO;
+
+	return clk_enable(phy->iface_clk);
+}
+
+/*
+ * The PLL provider can be resumed under the clock prepare lock. Keep
+ * iface prepared for runtime PM, but drop its RPMh XO sleep vote once
+ * runtime PM is disabled and the PHY is already suspended.
+ */
+static int dsi_phy_suspend_late(struct device *dev)
+{
+	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
+
+	if (phy->iface_clk && pm_runtime_status_suspended(dev))
+		dsi_phy_unprepare_iface(phy);
+
+	return 0;
+}
+
+static int dsi_phy_resume_early(struct device *dev)
+{
+	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
+
+	if (phy->iface_clk && !phy->iface_prepared)
+		return dsi_phy_prepare_iface(phy);
+
+	return 0;
+}
+
 static const struct dev_pm_ops dsi_phy_pm_ops = {
-	SET_RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+	RUNTIME_PM_OPS(dsi_phy_runtime_suspend, dsi_phy_runtime_resume, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(dsi_phy_suspend_late, dsi_phy_resume_early)
 };
 
 static struct platform_driver dsi_phy_platform_driver = {
