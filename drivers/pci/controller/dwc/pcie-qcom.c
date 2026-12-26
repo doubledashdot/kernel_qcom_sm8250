@@ -2793,11 +2793,31 @@ static int qcom_pcie_hold_l0(struct qcom_pcie *pcie)
 	return 0;
 }
 
+/* Only read local registers until the link has left low power. */
+static int qcom_pcie_drv_wait_link(struct qcom_pcie *pcie)
+{
+	bool up;
+	int ret;
+
+	if (readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_ALL_LINK_DOWN)
+		return -ENOLINK;
+
+	ret = qcom_pcie_hold_l0(pcie);
+	if (ret)
+		return ret;
+
+	ret = read_poll_timeout(qcom_pcie_link_up, up, up, 100, 100000, false, pcie->pci);
+	if (readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_ALL_LINK_DOWN)
+		return -ENOLINK;
+
+	return ret;
+}
+
 static int qcom_pcie_drv_restore(struct qcom_pcie *pcie)
 {
 	struct pci_dev *ep = pcie->drv_ep;
 	struct pci_dev *port = pci_upstream_bridge(ep);
-	int ret = 0;
+	int speed_ret, ret = 0;
 	u32 val;
 
 	if (pcie->drv_owned) {
@@ -2817,20 +2837,29 @@ static int qcom_pcie_drv_restore(struct qcom_pcie *pcie)
 		writel(val & ~(BIT(1) | BIT(3)), pcie->parf + PARF_CLKREQ_OVERRIDE);
 	}
 
-	if (!ret && qcom_pcie_link_up(pcie->pci) &&
-	    !(readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_ALL_LINK_DOWN)) {
-		ret = qcom_pcie_hold_l0(pcie);
-		if (!ret)
-			ret = pcie_set_target_speed(port, pcie->drv_speed, true);
-		if (pcie_capability_clear_and_set_word(port, PCI_EXP_LNKCTL2,
-						       PCI_EXP_LNKCTL2_TLS, pcie->drv_tls))
-			ret = -EIO;
-		if (!pci_device_is_present(ep))
-			ret = -ENODEV;
-	} else if (!ret) {
-		ret = -ENOLINK;
+	/* The DRV reply can precede exit from L1. Wait before retraining. */
+	ret = qcom_pcie_drv_wait_link(pcie);
+	if (ret)
+		goto failed_link;
+
+	speed_ret = pcie_set_target_speed(port, pcie->drv_speed, true);
+	if (pcie_capability_clear_and_set_word(port, PCI_EXP_LNKCTL2,
+					       PCI_EXP_LNKCTL2_TLS, pcie->drv_tls))
+		speed_ret = -EIO;
+
+	ret = qcom_pcie_drv_wait_link(pcie);
+	if (!ret && !pci_device_is_present(ep))
+		ret = -ENODEV;
+	if (!ret) {
+		ret = speed_ret;
+		goto out;
 	}
 
+failed_link:
+	pcie->drv_reclaim_failed = true;
+	dev_err(&ep->dev, "DRV link unavailable: LTSSM %#x, status %#x, CLKREQ %#x\n",
+		readl(pcie->parf + PARF_LTSSM), readl(pcie->parf + PARF_INT_ALL_STATUS),
+		readl(pcie->parf + PARF_CLKREQ_OVERRIDE));
 out:
 	qcom_pcie_release_l0(pcie);
 	enable_irq(pcie->global_irq);
@@ -2954,7 +2983,9 @@ static int qcom_pcie_suspend_late(struct device *dev)
 	if (ret)
 		goto rollback;
 
-	dev_info_ratelimited(dev, "SDX55 DRV handoff acknowledged at Gen1\n");
+	dev_info_ratelimited(dev, "SDX55 DRV handoff acknowledged at Gen1, LTSSM %#x, CLKREQ %#x\n",
+			     readl(pcie->parf + PARF_LTSSM),
+			     readl(pcie->parf + PARF_CLKREQ_OVERRIDE));
 	return 0;
 
 rollback:
@@ -2968,14 +2999,21 @@ static int qcom_pcie_resume_early(struct device *dev)
 {
 	const struct qcom_pcie_cfg *cfg = of_device_get_match_data(dev);
 	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	u32 ltssm = 0, clkreq = 0;
 	int ret;
 
 	if (cfg != &cfg_1_9_0 || !pcie || !pcie->drv_owned)
 		return 0;
 
+	if (!pcie->drv_reclaim_failed) {
+		ltssm = readl(pcie->parf + PARF_LTSSM);
+		clkreq = readl(pcie->parf + PARF_CLKREQ_OVERRIDE);
+	}
+
 	ret = qcom_pcie_drv_restore(pcie);
 	if (!ret)
-		dev_info_ratelimited(dev, "SDX55 DRV link reclaimed\n");
+		dev_info_ratelimited(dev, "SDX55 DRV link reclaimed, prior LTSSM %#x, CLKREQ %#x\n",
+				     ltssm, clkreq);
 
 	return ret;
 }
