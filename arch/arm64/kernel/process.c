@@ -123,12 +123,17 @@ void machine_power_off(void)
 
 static bool r8q_warm_panic_reset __ro_after_init;
 
-static int __init r8q_init_panic_reset(void)
+static int __init r8q_init_reset(void)
 {
 	r8q_warm_panic_reset = of_machine_is_compatible("samsung,r8q");
+
+	/* A hard PS_HOLD reset loses the ramoops region. */
+	if (r8q_warm_panic_reset && reboot_default)
+		reboot_mode = REBOOT_WARM;
+
 	return 0;
 }
-arch_initcall(r8q_init_panic_reset);
+arch_initcall(r8q_init_reset);
 
 /*
  * Restart requires that the secondary CPUs stop performing any activity
