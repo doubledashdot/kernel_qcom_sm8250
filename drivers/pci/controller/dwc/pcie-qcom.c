@@ -2592,9 +2592,9 @@ static bool r8q_drv_gate_phy = true;
 module_param(r8q_drv_gate_phy, bool, 0600);
 MODULE_PARM_DESC(r8q_drv_gate_phy, "Release shared PIPE and CFG AHB votes during r8q DRV");
 
-/* Restore PIPE last. Leave the reference and both TBU clocks alone. */
+/* PIPE is sequenced separately. Leave REFCLK and both TBU clocks alone. */
 static const char * const qcom_drv_clk_names[] = {
-	"aux", "cfg", "bus_master", "bus_slave", "slave_q2a", "pipe",
+	"aux", "cfg", "bus_master", "bus_slave", "slave_q2a",
 };
 
 static struct clk *qcom_pcie_drv_clk(struct qcom_pcie *pcie, const char *name)
@@ -2626,15 +2626,21 @@ static int qcom_pcie_drv_phy_notify(struct qcom_pcie *pcie, enum phy_pcie_state 
 
 static int qcom_pcie_drv_gate(struct qcom_pcie *pcie)
 {
+	struct clk *pipe = qcom_pcie_drv_clk(pcie, "pipe");
 	int i, ret;
 
 	if (!READ_ONCE(r8q_drv_gate_clks))
 		return 0;
 
-	/* Release the PHY votes while the host still holds both branches. */
+	/* Let the PHY stop PIPE before it switches the shared REFGEN mux. */
+	clk_disable_unprepare(pipe);
 	if (READ_ONCE(r8q_drv_gate_phy)) {
 		ret = qcom_pcie_drv_phy_notify(pcie, PHY_PCIE_RETENTION_ENTER);
 		if (ret) {
+			if (clk_prepare_enable(pipe)) {
+				pcie->drv_reclaim_failed = true;
+				dev_err(pcie->pci->dev, "Cannot roll back PIPE clock\n");
+			}
 			dev_err(pcie->pci->dev, "Cannot retain modem PHY (%d)\n", ret);
 			pcie->drv_failed = true;
 			return ret;
@@ -2670,15 +2676,29 @@ static int qcom_pcie_drv_ungate(struct qcom_pcie *pcie)
 
 	if (pcie->drv_phy_retained) {
 		ret = qcom_pcie_drv_phy_notify(pcie, PHY_PCIE_RETENTION_EXIT);
+		if (ret)
+			ret = qcom_pcie_drv_phy_notify(pcie, PHY_PCIE_RETENTION_EXIT);
 		if (ret) {
 			dev_err(pcie->pci->dev, "Cannot restore modem PHY clocks (%d)\n", ret);
 			err = ret;
-		} else {
-			pcie->drv_phy_retained = false;
+			goto out;
 		}
+		pcie->drv_phy_retained = false;
 	}
-	if (err)
+
+	/* The PHY restores REFGEN and its AUX clock before enabling PIPE. */
+	ret = clk_prepare_enable(qcom_pcie_drv_clk(pcie, "pipe"));
+	if (ret)
+		ret = clk_prepare_enable(qcom_pcie_drv_clk(pcie, "pipe"));
+	if (ret) {
+		dev_err(pcie->pci->dev, "Cannot restore PIPE clock (%d)\n", ret);
+		err = ret;
+	}
+out:
+	if (err) {
 		pcie->drv_failed = true;
+		pcie->drv_reclaim_failed = true;
+	}
 	pcie->drv_clks_off = false;
 	return err;
 }
@@ -2784,8 +2804,13 @@ static int qcom_pcie_drv_restore(struct qcom_pcie *pcie)
 		ret = qcom_drv_command(false);
 		if (ret)
 			ret = qcom_drv_command(false);
-		pcie->drv_reclaim_failed = !!ret;
+		pcie->drv_reclaim_failed |= !!ret;
 		pcie->drv_owned = false;
+		if (pcie->drv_reclaim_failed) {
+			if (!ret)
+				ret = -EIO;
+			goto out;
+		}
 
 		/* Release the remote CLKREQ# override before accessing PCI. */
 		val = readl(pcie->parf + PARF_CLKREQ_OVERRIDE);
@@ -2806,6 +2831,7 @@ static int qcom_pcie_drv_restore(struct qcom_pcie *pcie)
 		ret = -ENOLINK;
 	}
 
+out:
 	qcom_pcie_release_l0(pcie);
 	enable_irq(pcie->global_irq);
 	if (ret) {
