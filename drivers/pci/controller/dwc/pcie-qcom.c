@@ -332,6 +332,7 @@ struct qcom_pcie {
 	struct list_head ports;
 	struct gpio_desc *reset;
 	int global_irq;
+	bool modem_reset;
 	struct pci_dev *drv_ep;
 	enum pci_bus_speed drv_speed;
 	u16 drv_tls;
@@ -378,6 +379,58 @@ static void qcom_pcie_perst_deassert(struct qcom_pcie *pcie)
 	__qcom_pcie_perst_assert(pcie, false);
 }
 
+/*
+ * A warm AP reboot can leave the external modem in Polling even after
+ * PERST#. Only retry before enumeration, never on resume or recovery of
+ * a live endpoint. The normal DesignWare link wait follows this retry.
+ */
+static void qcom_pcie_retry_modem(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	struct reset_control *rst;
+	struct device_node *port;
+	u32 val, state;
+	bool up;
+	int ret;
+
+	if (!pcie->modem_reset || pci->pp.bridge->bus || !pcie->cfg->ops->ltssm_enable)
+		return;
+
+	ret = read_poll_timeout(dw_pcie_link_up, up, up, 10000, 1000000, false, pci);
+	if (!ret)
+		return;
+
+	val = readl(pcie->parf + PARF_LTSSM);
+	state = FIELD_GET(PARF_LTSSM_STATE_MASK, val);
+	if (state != DW_PCIE_LTSSM_POLL_ACTIVE &&
+	    state != DW_PCIE_LTSSM_POLL_COMPLIANCE)
+		return;
+
+	/* A missing reset provider must not block normal enumeration. */
+	port = of_get_child_by_name(pci->dev->of_node, "pcie");
+	if (!port)
+		return;
+	rst = of_reset_control_get_exclusive(port, "modem");
+	of_node_put(port);
+	if (IS_ERR(rst)) {
+		dev_warn(pci->dev, "SDX55 reset unavailable: %pe\n", rst);
+		return;
+	}
+
+	dev_warn(pci->dev, "SDX55 stuck in Polling (%#x), retrying with PMX55 reset\n", val);
+	writel(val & ~LTSSM_EN, pcie->parf + PARF_LTSSM);
+	qcom_pcie_perst_assert(pcie);
+	ret = reset_control_reset(rst);
+	reset_control_put(rst);
+	if (ret)
+		dev_err(pci->dev, "SDX55 warm reset failed: %d\n", ret);
+	else
+		msleep(150);
+
+	qcom_pcie_perst_deassert(pcie);
+	pcie->cfg->ops->ltssm_enable(pcie);
+}
+
 static int qcom_pcie_start_link(struct dw_pcie *pci)
 {
 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
@@ -390,6 +443,8 @@ static int qcom_pcie_start_link(struct dw_pcie *pci)
 	/* Enable Link Training state machine */
 	if (pcie->cfg->ops->ltssm_enable)
 		pcie->cfg->ops->ltssm_enable(pcie);
+
+	qcom_pcie_retry_modem(pcie);
 
 	return 0;
 }
@@ -2198,6 +2253,10 @@ static int qcom_pcie_parse_port(struct qcom_pcie *pcie, struct device_node *node
 	struct qcom_pcie_port *port;
 	struct phy *phy;
 	int ret;
+
+	if (of_machine_is_compatible("samsung,r8q") &&
+	    of_property_match_string(node, "reset-names", "modem") >= 0)
+		pcie->modem_reset = true;
 
 	phy = devm_of_phy_get(dev, node, NULL);
 	if (IS_ERR(phy))
