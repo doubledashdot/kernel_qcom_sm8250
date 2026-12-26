@@ -14,7 +14,7 @@ struct qrtr_mhi_dev {
 	struct qrtr_endpoint ep;
 	struct mhi_device *mhi_dev;
 	struct device *dev;
-	bool retained_m3;
+	bool channels_retained;
 };
 
 /* From MHI to QRTR */
@@ -178,9 +178,19 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 	if (mhi_dev->mhi_cntrl->no_m3)
 		return 0;
 
+	/*
+	 * Fast suspend leaves MHISTATUS in M0 or M2, but the host cannot
+	 * process channel commands until after our early resume callback.
+	 * Remember the decision across a failed or aborted handoff too.
+	 */
+	if (mhi_pm_is_fast_suspended(mhi_dev->mhi_cntrl)) {
+		qdev->channels_retained = true;
+		return 0;
+	}
+
 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
-	qdev->retained_m3 = mhi_dev->mhi_cntrl->m3_status_lost &&
-			    state == MHI_STATE_M3;
+	qdev->channels_retained = mhi_dev->mhi_cntrl->m3_status_lost &&
+				  state == MHI_STATE_M3;
 
 	/*
 	 * If the device is in suspend state, then no need for the
@@ -208,8 +218,8 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 	 * PERST# can clear MHISTATUS before the controller resumes.
 	 * Don't prepare channels we left running in suspend_late().
 	 */
-	if (qdev->retained_m3) {
-		qdev->retained_m3 = false;
+	if (qdev->channels_retained) {
+		qdev->channels_retained = false;
 		return 0;
 	}
 

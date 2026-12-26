@@ -937,6 +937,20 @@ unlock:
 }
 EXPORT_SYMBOL_GPL(mhi_pm_fast_suspend);
 
+bool mhi_pm_is_fast_suspended(struct mhi_controller *cntrl)
+{
+	unsigned long flags;
+	bool suspended;
+
+	read_lock_irqsave(&cntrl->pm_lock, flags);
+	suspended = cntrl->pm_state == MHI_PM_M3 &&
+		    (cntrl->dev_state == MHI_STATE_M0 || cntrl->dev_state == MHI_STATE_M2);
+	read_unlock_irqrestore(&cntrl->pm_lock, flags);
+
+	return suspended;
+}
+EXPORT_SYMBOL_GPL(mhi_pm_is_fast_suspended);
+
 int mhi_pm_fast_resume(struct mhi_controller *cntrl, enum mhi_state saved)
 {
 	struct mhi_event *ctrl = cntrl->mhi_event;
