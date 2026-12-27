@@ -9415,6 +9415,14 @@ int ath11k_wmi_wow_enable(struct ath11k *ar)
 
 	cmd->enable = 1;
 	cmd->pause_iface_config = WOW_IFACE_PAUSE_ENABLED;
+
+	/* The r8q takes PCIe0 to L2 and asserts PERST# during system
+	 * suspend. Distinguish this from runtime WoW with the link retained.
+	 */
+	if (ar->ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
+	    of_machine_is_compatible("samsung,r8q"))
+		cmd->flags = WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW;
+
 	ath11k_dbg(ar->ab, ATH11K_DBG_WMI, "tlv wow enable\n");
 
 	ret = ath11k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_ENABLE_CMDID);

@@ -6065,6 +6065,8 @@ struct wmi_wow_add_del_event_cmd {
 	u32 event_bitmap;
 } __packed;
 
+#define WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW	BIT(5)
+
 struct wmi_wow_enable_cmd {
 	u32 tlv_header;
 	u32 enable;
