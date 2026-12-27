@@ -483,6 +483,10 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 	}
 	output = &vfe->line[vfe->wm_output_map[wm]].output;
 
+	/* Too late: vfe_flush_buffers() returns the buffers */
+	if (output->state == VFE_OUTPUT_STOPPING)
+		goto out_unlock;
+
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
 		dev_err_ratelimited(vfe->camss->dev,
