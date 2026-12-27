@@ -467,6 +467,10 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 	}
 	output = &vfe->line[vfe->wm_output_map[wm]].output;
 
+	/* Too late: vfe_flush_buffers() returns the buffers */
+	if (output->state == VFE_OUTPUT_STOPPING)
+		goto out_unlock;
+
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
 		dev_err_ratelimited(vfe->camss->dev,
@@ -820,6 +824,8 @@ static void vfe_disable_output(struct vfe_line *line)
 	for (i = 0; i < output->wm_num; i++)
 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
 	output->gen2.active_num = 0;
+	/* A write master may still report its last frame, see vfe_buf_done() */
+	output->state = VFE_OUTPUT_STOPPING;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
 
