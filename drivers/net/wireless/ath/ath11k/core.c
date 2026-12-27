@@ -1211,7 +1211,7 @@ static int ath11k_core_suspend_default(struct ath11k_base *ab)
 	if (ret) {
 		ath11k_warn(ab, "failed to stop dp rx (and timer) pktlog during suspend: %d\n",
 			    ret);
-		return ret;
+		goto out;
 	}
 
 	/* So far only single_pdev_only devices can reach here,
@@ -1220,19 +1220,20 @@ static int ath11k_core_suspend_default(struct ath11k_base *ab)
 	ret = ath11k_mac_wait_tx_complete(ab->pdevs[0].ar);
 	if (ret) {
 		ath11k_warn(ab, "failed to wait tx complete: %d\n", ret);
-		return ret;
+		goto out;
 	}
 
 	ret = ath11k_dp_rx_pktlog_stop(ab, false);
 	if (ret) {
 		ath11k_warn(ab, "failed to stop dp rx pktlog during suspend: %d\n",
 			    ret);
-		return ret;
+		goto out;
 	}
 
 	ath11k_ce_stop_shadow_timers(ab);
 	ath11k_dp_stop_shadow_timers(ab);
 
+out:
 	/* PM framework skips suspend_late/resume_early callbacks
 	 * if other devices report errors in their suspend callbacks.
 	 * However ath11k_core_resume() would still be called because
@@ -1246,7 +1247,7 @@ static int ath11k_core_suspend_default(struct ath11k_base *ab)
 	 */
 	complete(&ab->restart_completed);
 
-	return 0;
+	return ret;
 }
 
 int ath11k_core_suspend(struct ath11k_base *ab)
