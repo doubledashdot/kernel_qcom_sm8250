@@ -309,6 +309,18 @@ static int sm8250_tdm_hw_params(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	int clk_id = sm8250_tdm_clk_id(cpu_dai->id);
+
+	if (clk_id >= 0 && !snd_soc_dai_active(cpu_dai))
+		snd_soc_dai_set_sysclk(cpu_dai, clk_id, 0, substream->stream);
+
+	qcom_snd_sdw_shutdown(substream);
+}
+
 static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 				struct snd_pcm_hw_params *params)
 {
@@ -325,7 +337,7 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 
 static const struct snd_soc_ops sm8250_be_ops = {
 	.startup = sm8250_snd_startup,
-	.shutdown = qcom_snd_sdw_shutdown,
+	.shutdown = sm8250_snd_shutdown,
 	.hw_params = sm8250_snd_hw_params,
 	.hw_free = sm8250_snd_hw_free,
 	.prepare = sm8250_snd_prepare,
