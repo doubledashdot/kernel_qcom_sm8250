@@ -915,7 +915,7 @@ static const struct cci_reg_sequence imx616_3264x2448_regs[] = {
 	{ CCI_REG8(0x034e), 0x09 },
 	{ CCI_REG8(0x034f), 0x90 },
 	{ CCI_REG8(0x0301), 0x05 },
-	{ CCI_REG8(0x0303), 0x04 },
+	{ CCI_REG8(0x0303), 0x02 },
 	{ CCI_REG8(0x0305), 0x04 },
 	{ CCI_REG8(0x0306), 0x00 },
 	{ CCI_REG8(0x0307), 0xed },
@@ -1193,7 +1193,11 @@ static const struct imx616_mode imx616_supported_modes[] = {
 		.height = 1836,
 		.llp = 3768,
 		.fll = 2514,
-		.pixel_rate = 568800000ULL,
+		/*
+		 * Half of what the vendor uses: the lines have to last long
+		 * enough for the lowered CSI-2 link rate.
+		 */
+		.pixel_rate = 284400000ULL,
 		.exposure_def = 2466,
 		.link_freq_idx = IMX616_LINK_FREQ_514MHZ_IDX,
 		.crop = { 16, 628, 6528, 3672 },
