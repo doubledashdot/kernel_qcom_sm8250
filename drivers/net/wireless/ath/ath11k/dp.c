@@ -883,6 +883,7 @@ void ath11k_dp_pdev_free(struct ath11k_base *ab)
 		ath11k_dp_rx_pdev_free(ab, i);
 		ath11k_debugfs_unregister(ar);
 		ath11k_dp_rx_pdev_mon_detach(ar);
+		atomic_set(&ar->dp.num_tx_pending, 0);
 	}
 }
 
