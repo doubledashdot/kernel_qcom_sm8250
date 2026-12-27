@@ -21,6 +21,8 @@
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
+#include "internal.h"
+
 /* DRV needs ASPM L1 substates, but both sides stay in PCI D0. */
 #define R8Q_LINK_DISABLE	(PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_CLKPM | \
 				 PCIE_LINK_STATE_L1_1_PCIPM | PCIE_LINK_STATE_L1_2_PCIPM)
@@ -1217,7 +1219,7 @@ struct mhi_pci_device {
 	struct mhi_controller mhi_cntrl;
 	struct pci_saved_state *pci_state;
 	struct delayed_work recovery_work;
-	struct delayed_work resume_work;
+	struct work_struct resume_work;
 	struct wakeup_source *recovery_ws;
 	struct wakeup_source *boot_ws;
 	struct timer_list health_check_timer;
@@ -1613,7 +1615,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 
 	INIT_DELAYED_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
-	INIT_DELAYED_WORK(&mhi_pdev->resume_work, mhi_pci_resume_work);
+	INIT_WORK(&mhi_pdev->resume_work, mhi_pci_resume_work);
 
 	if (pdev->is_virtfn && info->vf_config)
 		mhi_cntrl_config = info->vf_config;
@@ -1745,7 +1747,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
-	cancel_delayed_work_sync(&mhi_pdev->resume_work);
+	cancel_work_sync(&mhi_pdev->resume_work);
 	cancel_delayed_work_sync(&mhi_pdev->recovery_work);
 	wakeup_source_unregister(mhi_pdev->recovery_ws);
 	mhi_pdev->recovery_ws = NULL;
@@ -1943,8 +1945,8 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 	if ((busy & WORK_BUSY_RUNNING) || (mhi_pdev->r8q && system_sleep && busy))
 		goto abort_suspend;
 
-	if (delayed_work_pending(&mhi_pdev->resume_work) ||
-	    (work_busy(&mhi_pdev->resume_work.work) & WORK_BUSY_RUNNING))
+	if (work_pending(&mhi_pdev->resume_work) ||
+	    (work_busy(&mhi_pdev->resume_work) & WORK_BUSY_RUNNING))
 		goto abort_suspend;
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
@@ -1987,13 +1989,6 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 		}
 		goto abort_suspend;
 	}
-
-	/* Only a completed device transition can authorize link shutdown. */
-	if (system_sleep && mhi_pdev->owns_no_d3 && !mhi_cntrl->no_m3 &&
-	    READ_ONCE(mhi_cntrl->dev_state) == MHI_STATE_M3 &&
-	    !test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status) &&
-	    !test_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status))
-		qcom_pcie_m3_arm(pdev);
 
 pci_suspend:
 	if (!mhi_pdev->keep_d0) {
@@ -2114,6 +2109,31 @@ static int __maybe_unused mhi_pci_suspend(struct device *dev)
 	return ret;
 }
 
+static bool mhi_pci_can_poweroff(struct mhi_pci_device *mhi_pdev)
+{
+	struct mhi_controller *cntrl = &mhi_pdev->mhi_cntrl;
+	unsigned long flags;
+	bool ready;
+
+	if (!mhi_pdev->owns_no_d3 || READ_ONCE(mhi_pdev->fast_suspend) ||
+	    !test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
+	    !test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status) ||
+	    test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status) ||
+	    test_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status) ||
+	    work_busy(&mhi_pdev->recovery_work.work) ||
+	    delayed_work_pending(&mhi_pdev->recovery_work) ||
+	    (work_busy(&mhi_pdev->resume_work) & WORK_BUSY_RUNNING))
+		return false;
+
+	read_lock_irqsave(&cntrl->pm_lock, flags);
+	ready = !cntrl->no_m3 && cntrl->ee == MHI_EE_AMSS &&
+		cntrl->pm_state == MHI_PM_M3 && cntrl->dev_state == MHI_STATE_M3 &&
+		!atomic_read(&cntrl->dev_wake) && !atomic_read(&cntrl->pending_pkts);
+	read_unlock_irqrestore(&cntrl->pm_lock, flags);
+
+	return ready;
+}
+
 static int __maybe_unused mhi_pci_suspend_late(struct device *dev)
 {
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
@@ -2126,6 +2146,15 @@ static int __maybe_unused mhi_pci_suspend_late(struct device *dev)
 	     atomic_read(&cntrl->dev_wake) || atomic_read(&cntrl->pending_pkts)))
 		return -EBUSY;
 
+	/*
+	 * The host drops its arm in complete(), but deferred MHI resume
+	 * can leave the endpoint in M3 across consecutive s2idle cycles.
+	 * Revalidate it on every pass before the parent's suspend_late.
+	 * The resume worker stays frozen throughout device suspend.
+	 */
+	if (mhi_pci_can_poweroff(mhi_pdev))
+		qcom_pcie_m3_arm(to_pci_dev(dev));
+
 	return 0;
 }
 
@@ -2133,13 +2162,7 @@ static void mhi_pci_resume_work(struct work_struct *work)
 {
 	struct mhi_pci_device *mhi_pdev = container_of(work,
 						       struct mhi_pci_device,
-						       resume_work.work);
-
-	if (pm_suspend_target_state != PM_SUSPEND_ON) {
-		queue_delayed_work(system_long_wq, &mhi_pdev->resume_work,
-				   msecs_to_jiffies(500));
-		return;
-	}
+						       resume_work);
 
 	mhi_pci_runtime_resume(mhi_pdev->mhi_cntrl.cntrl_dev);
 }
@@ -2150,7 +2173,12 @@ static int __maybe_unused mhi_pci_resume(struct device *dev)
 	int ret;
 
 	if (mhi_pdev->r8q) {
-		queue_delayed_work(system_long_wq, &mhi_pdev->resume_work, 0);
+		/*
+		 * Thaw follows PM_SUSPEND_ON. Resume MHI as soon as workers
+		 * thaw so queued transfers can drain before another s2idle
+		 * attempt. A running worker must finish before devices freeze.
+		 */
+		queue_work(system_freezable_wq, &mhi_pdev->resume_work);
 		pm_runtime_enable(dev);
 		return 0;
 	}
@@ -2176,7 +2204,7 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
 	 */
 	if (!to_pci_dev(dev)->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
-	cancel_delayed_work_sync(&mhi_pdev->resume_work);
+	cancel_work_sync(&mhi_pdev->resume_work);
 	cancel_delayed_work_sync(&mhi_pdev->recovery_work);
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
