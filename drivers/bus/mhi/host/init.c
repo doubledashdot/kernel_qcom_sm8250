@@ -618,9 +618,10 @@ void mhi_deinit_chan_ctxt(struct mhi_controller *mhi_cntrl,
 
 	buf_ring = &mhi_chan->buf_ring;
 	tre_ring = &mhi_chan->tre_ring;
-	chan_ctxt = &mhi_cntrl->mhi_ctxt->chan_ctxt[mhi_chan->chan];
+	chan_ctxt = mhi_cntrl->mhi_ctxt ?
+		    &mhi_cntrl->mhi_ctxt->chan_ctxt[mhi_chan->chan] : NULL;
 
-	if (!chan_ctxt->rbase) /* Already uninitialized */
+	if (!tre_ring->base) /* Already uninitialized */
 		return;
 
 	dma_free_coherent(mhi_cntrl->cntrl_dev, tre_ring->alloc_size,
@@ -629,6 +630,9 @@ void mhi_deinit_chan_ctxt(struct mhi_controller *mhi_cntrl,
 
 	buf_ring->base = tre_ring->base = NULL;
 	tre_ring->ctxt_wp = NULL;
+	if (!chan_ctxt)
+		return;
+
 	chan_ctxt->rbase = 0;
 	chan_ctxt->rlen = 0;
 	chan_ctxt->rp = 0;
