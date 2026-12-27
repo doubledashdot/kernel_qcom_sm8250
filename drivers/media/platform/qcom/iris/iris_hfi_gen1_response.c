@@ -406,6 +406,22 @@ error:
 	dev_err(inst->core->dev, "error in etb done\n");
 }
 
+/* Encoder timestamps are in microseconds in the firmware, look up the original */
+static u64 iris_hfi_gen1_ts_us_to_ns(struct iris_inst *inst, u64 timestamp_us)
+{
+	u32 count = ARRAY_SIZE(inst->tss);
+	u32 i, idx;
+
+	/* Newest first, timestamps may repeat after a restart */
+	for (i = 1; i <= count; i++) {
+		idx = (inst->metadata_idx + count - i) % count;
+		if (inst->tss[idx].ts_us == timestamp_us)
+			return inst->tss[idx].ts_ns;
+	}
+
+	return timestamp_us * NSEC_PER_USEC;
+}
+
 static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 {
 	struct hfi_msg_session_fbd_uncompressed_plane0_pkt *uncom_pkt = packet;
@@ -423,7 +439,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	struct iris_buffers *buffers;
 	u32 hfi_flags;
 	u32 offset;
-	u64 timestamp_us = 0;
+	u64 timestamp = 0;
 	bool found = false;
 	u32 flags = 0;
 
@@ -510,8 +526,10 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	buf->data_size = filled_len;
 
 	if (filled_len) {
-		timestamp_us = timestamp_hi;
-		timestamp_us = (timestamp_us << 32) | timestamp_lo;
+		timestamp = timestamp_hi;
+		timestamp = (timestamp << 32) | timestamp_lo;
+		if (inst->domain == ENCODER)
+			timestamp = iris_hfi_gen1_ts_us_to_ns(inst, timestamp);
 	} else {
 		if (inst->domain == DECODER && uncom_pkt->stream_id == 1 &&
 		    !inst->last_buffer_dequeued) {
@@ -526,7 +544,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 			}
 		}
 	}
-	buf->timestamp = timestamp_us;
+	buf->timestamp = timestamp;
 
 	switch (pic_type) {
 	case HFI_GEN1_PICTURE_IDR:
