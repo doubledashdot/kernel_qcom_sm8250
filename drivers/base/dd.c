@@ -197,6 +197,16 @@ void driver_deferred_probe_trigger(void)
 	queue_work(system_dfl_wq, &deferred_probe_work);
 }
 
+static void driver_deferred_probe_retry(struct device *dev)
+{
+	mutex_lock(&deferred_probe_mutex);
+	if (!list_empty(&dev->p->deferred_probe))
+		list_move_tail(&dev->p->deferred_probe, &deferred_probe_active_list);
+	mutex_unlock(&deferred_probe_mutex);
+
+	queue_work(system_dfl_wq, &deferred_probe_work);
+}
+
 /**
  * device_block_probing() - Block/defer device's probes
  *
@@ -905,7 +915,7 @@ static int driver_probe_device(const struct device_driver *drv, struct device *d
 		 */
 		if (trigger_count != atomic_read(&deferred_trigger_count) &&
 		    !defer_all_probes)
-			driver_deferred_probe_trigger();
+			driver_deferred_probe_retry(dev);
 	}
 	atomic_dec(&probe_count);
 	wake_up_all(&probe_waitqueue);
