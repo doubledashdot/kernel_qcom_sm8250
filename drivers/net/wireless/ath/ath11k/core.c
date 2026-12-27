@@ -1293,10 +1293,13 @@ int ath11k_core_resume_early(struct ath11k_base *ab)
 	if (ab->actual_pm_policy == ATH11K_PM_WOW)
 		return 0;
 
+	clear_bit(ATH11K_FLAG_RESUME_FAILED, &ab->dev_flags);
 	reinit_completion(&ab->restart_completed);
 	ret = ath11k_hif_power_up(ab);
-	if (ret)
+	if (ret) {
 		ath11k_warn(ab, "failed to power up hif during resume: %d\n", ret);
+		set_bit(ATH11K_FLAG_RESUME_FAILED, &ab->dev_flags);
+	}
 
 	return ret;
 }
@@ -1307,6 +1310,9 @@ static int ath11k_core_resume_default(struct ath11k_base *ab)
 	struct ath11k *ar;
 	long time_left;
 	int ret;
+
+	if (test_bit(ATH11K_FLAG_RESUME_FAILED, &ab->dev_flags))
+		return -EIO;
 
 	time_left = wait_for_completion_timeout(&ab->restart_completed,
 						ATH11K_RESET_TIMEOUT_HZ);
