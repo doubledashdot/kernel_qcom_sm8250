@@ -7643,6 +7643,7 @@ static void ath11k_mgmt_rx_event(struct ath11k_base *ab, struct sk_buff *skb)
 	}
 
 	memset(status, 0, sizeof(*status));
+	status->boottime_ns = ktime_get_boottime_ns();
 
 	ath11k_dbg(ab, ATH11K_DBG_MGMT, "event mgmt rx status %08x\n",
 		   rx_ev.status);
