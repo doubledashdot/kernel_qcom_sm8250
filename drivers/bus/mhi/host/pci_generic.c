@@ -2120,7 +2120,6 @@ static bool mhi_pci_can_poweroff(struct mhi_pci_device *mhi_pdev)
 	    !test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 	    !test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status) ||
 	    test_bit(MHI_PCI_DEV_IN_ERR, &mhi_pdev->status) ||
-	    test_bit(MHI_PCI_DEV_DRV_FAILED, &mhi_pdev->status) ||
 	    work_busy(&mhi_pdev->recovery_work.work) ||
 	    delayed_work_pending(&mhi_pdev->recovery_work) ||
 	    (work_busy(&mhi_pdev->resume_work) & WORK_BUSY_RUNNING))
