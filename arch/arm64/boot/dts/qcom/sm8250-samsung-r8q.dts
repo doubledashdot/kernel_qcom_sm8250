@@ -16,7 +16,36 @@
 	chassis-type = "handset";
 
 	aliases {
+		i2c19 = &i2c_wpc;
 		serial0 = &uart6;
+	};
+
+	i2c_wpc: i2c-wpc {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 71 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 72 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		pinctrl-0 = <&wpc_i2c_default>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		wireless-charger@3b {
+			compatible = "idt,p9320";
+			reg = <0x3b>;
+			interrupts-extended = <&tlmm 70 IRQ_TYPE_EDGE_FALLING>;
+			irq-gpios = <&tlmm 70 GPIO_ACTIVE_LOW>;
+			detect-gpios = <&pm8150l_gpios 1 GPIO_ACTIVE_HIGH>;
+			enable-gpios = <&tlmm 127 GPIO_ACTIVE_LOW>;
+			uno-supply = <&max77705_uno>;
+			idt,battery = <&fuel_gauge>;
+			idt,fod-cc = /bits/ 8 <150 60 142 49 150 31 150 24 155 8 156 3>;
+			idt,fod-cv = /bits/ 8 <150 90 142 79 150 61 150 54 155 38 156 33>;
+			idt,fod-full = /bits/ 8 <255 127 255 127 255 127
+						 255 127 255 127 255 127>;
+			pinctrl-0 = <&wpc_int_default>, <&wpc_det_default>;
+			pinctrl-names = "default";
+		};
 	};
 
 	fingerprint {
@@ -334,6 +363,12 @@
 				regulator-min-microvolt = <5000000>;
 				regulator-max-microvolt = <5000000>;
 			};
+
+			max77705_uno: uno {
+				regulator-name = "max77705-uno";
+				regulator-min-microvolt = <5000000>;
+				regulator-max-microvolt = <7500000>;
+			};
 		};
 	};
 
@@ -392,7 +427,7 @@
 	 * IRQ 2 = INTSRC FG of the MAX77705 MFD enables 1% SOC change alerts
 	 * so userspace gets live battery level updates without plugging in.
 	 */
-	fuel-gauge@36 {
+	fuel_gauge: fuel-gauge@36 {
 		compatible = "maxim,max77705-battery";
 		reg = <0x36>;
 		io-channels = <&pm8150l_adc ADC5_GPIO1_100K_PU>;
@@ -407,6 +442,20 @@
 	ts_int_default: ts-int-default-state {
 		pins = "gpio15";
 		function = "gpio";
+		bias-disable;
+	};
+
+	wpc_int_default: wpc-int-default-state {
+		pins = "gpio70";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	wpc_i2c_default: wpc-i2c-default-state {
+		pins = "gpio71", "gpio72";
+		function = "gpio";
+		drive-strength = <2>;
 		bias-disable;
 	};
 
@@ -478,6 +527,14 @@
 		function = "normal";
 		bias-disable;
 		output-low;
+	};
+
+	wpc_det_default: wpc-det-default-state {
+		pins = "gpio1";
+		function = "normal";
+		input-enable;
+		bias-disable;
+		power-source = <0>;
 	};
 
 	max77705_int_default: max77705-int-default-state {
