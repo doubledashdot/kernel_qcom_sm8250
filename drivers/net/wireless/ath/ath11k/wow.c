@@ -5,6 +5,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/of.h>
 
 #include "mac.h"
 
@@ -858,6 +859,9 @@ exit:
 int ath11k_wow_init(struct ath11k *ar)
 {
 	if (!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map))
+		return 0;
+
+	if (of_machine_is_compatible("samsung,r8q"))
 		return 0;
 
 	ar->wow.wowlan_support = ath11k_wowlan_support;
