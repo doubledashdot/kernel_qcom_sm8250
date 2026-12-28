@@ -209,7 +209,16 @@ struct ak7377_samsung_calibration {
 	__le32 crc;
 };
 
-static int ak7377_read_calibration(struct device *dev, u32 *far, u32 *near)
+/*
+ * The calibration has the positions that focus on infinity and on something
+ * close. Neither is where the travel of the lens ends. It moves on to all of
+ * the positions there are, for closer things. And the position for infinity
+ * depends on the temperature and on which way the camera points: the vendor's
+ * software allows for this part of the distance between both.
+ */
+#define AK7377_INFINITY_MARGIN_PERCENT	15
+
+static int ak7377_read_calibration(struct device *dev, u32 *lowest, u32 *infinity)
 {
 	struct ak7377_samsung_calibration *cal;
 	struct nvmem_cell *cell;
@@ -244,8 +253,8 @@ static int ak7377_read_calibration(struct device *dev, u32 *far, u32 *near)
 		goto out;
 	}
 
-	*far = pan;
-	*near = macro;
+	*infinity = pan;
+	*lowest = pan - min(pan, (macro - pan) * AK7377_INFINITY_MARGIN_PERCENT / 100);
 out:
 	kfree(cal);
 	return ret;
@@ -257,11 +266,11 @@ static int ak7375_init_controls(struct ak7375_device *dev_vcm)
 	const struct v4l2_ctrl_ops *ops = &ak7375_vcm_ctrl_ops;
 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
 	struct device *dev = dev_vcm->sd.dev;
-	u32 far = 0, near = cdef->focus_pos_max;
+	u32 lowest = 0, infinity = 0;
 	int ret;
 
 	if (cdef == &ak7377_cdef && device_property_present(dev, "nvmem-cells")) {
-		ret = ak7377_read_calibration(dev, &far, &near);
+		ret = ak7377_read_calibration(dev, &lowest, &infinity);
 		if (ret == -EPROBE_DEFER)
 			return dev_err_probe(dev, ret, "Waiting for focus calibration\n");
 		if (ret)
@@ -272,8 +281,9 @@ static int ak7375_init_controls(struct ak7375_device *dev_vcm)
 	v4l2_ctrl_handler_init(hdl, 1);
 
 	dev_vcm->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
-					    far, near, cdef->focus_steps, far);
-	dev_vcm->cur_pos = far;
+					    lowest, cdef->focus_pos_max,
+					    cdef->focus_steps, infinity);
+	dev_vcm->cur_pos = infinity;
 
 	if (hdl->error)
 		dev_err(dev_vcm->sd.dev, "%s fail error: 0x%x\n",
