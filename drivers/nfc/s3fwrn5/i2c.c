@@ -17,6 +17,7 @@
 #include <linux/skbuff.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <net/nfc/nfc.h>
 
@@ -26,6 +27,7 @@
 #define S3FWRN5_NCI_RAW_NAME "s3fwrn5-nci"
 #define S3FWRN5_NCI_RAW_MAX_FRAME 512
 #define S3FWRN5_NCI_RAW_MAX_QUEUE 64
+#define S3FWRN5_NCI_RAW_IDLE_MS 1000
 #define S3FWRN5_NCI_IOC_POWER_CYCLE _IO('N', 1)
 
 struct s3fwrn5_i2c_phy {
@@ -37,22 +39,55 @@ struct s3fwrn5_i2c_phy {
 	struct sk_buff_head rx_queue;
 	wait_queue_head_t rx_wait;
 	bool raw_open;
+	bool raw_awake;
+	struct delayed_work raw_idle_work;
 
 	unsigned int irq_skip:1;
 };
 
+static void s3fwrn5_i2c_raw_wake(struct s3fwrn5_i2c_phy *phy)
+{
+	if (!phy->raw_awake) {
+		gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 1);
+		msleep(S3FWRN5_EN_WAIT_TIME);
+		phy->raw_awake = true;
+	}
+
+	mod_delayed_work(system_percpu_wq, &phy->raw_idle_work,
+			 msecs_to_jiffies(S3FWRN5_NCI_RAW_IDLE_MS));
+}
+
+static void s3fwrn5_i2c_raw_sleep(struct s3fwrn5_i2c_phy *phy)
+{
+	mutex_lock(&phy->common.mutex);
+	if (phy->raw_open && phy->raw_awake) {
+		gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 0);
+		phy->raw_awake = false;
+	}
+	mutex_unlock(&phy->common.mutex);
+}
+
+static void s3fwrn5_i2c_raw_idle_work(struct work_struct *work)
+{
+	s3fwrn5_i2c_raw_sleep(container_of(to_delayed_work(work),
+					   struct s3fwrn5_i2c_phy,
+					   raw_idle_work));
+}
+
 static void s3fwrn5_i2c_raw_power_on(struct s3fwrn5_i2c_phy *phy)
 {
 	s3fwrn5_phy_power_ctrl(&phy->common, S3FWRN5_MODE_NCI);
-	gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 1);
-	msleep(S3FWRN5_EN_WAIT_TIME);
+	phy->raw_awake = false;
+	s3fwrn5_i2c_raw_wake(phy);
 	phy->irq_skip = false;
 }
 
 static void s3fwrn5_i2c_raw_power_off(struct s3fwrn5_i2c_phy *phy)
 {
 	phy->irq_skip = true;
+	cancel_delayed_work(&phy->raw_idle_work);
 	gpiod_set_value_cansleep(phy->common.gpio_fw_wake, 0);
+	phy->raw_awake = false;
 	s3fwrn5_phy_power_ctrl(&phy->common, S3FWRN5_MODE_COLD);
 }
 
@@ -252,6 +287,7 @@ static ssize_t s3fwrn5_i2c_raw_write(struct file *filp, const char __user *buf,
 	}
 
 	phy->irq_skip = false;
+	s3fwrn5_i2c_raw_wake(phy);
 	ret = i2c_master_send(phy->i2c_dev, kbuf, count);
 	if (ret == -EREMOTEIO) {
 		usleep_range(110000, 120000);
@@ -355,6 +391,7 @@ static int s3fwrn5_i2c_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	mutex_init(&phy->common.mutex);
+	INIT_DELAYED_WORK(&phy->raw_idle_work, s3fwrn5_i2c_raw_idle_work);
 	skb_queue_head_init(&phy->rx_queue);
 	init_waitqueue_head(&phy->rx_wait);
 	phy->common.mode = S3FWRN5_MODE_COLD;
@@ -457,12 +494,25 @@ static void s3fwrn5_i2c_remove(struct i2c_client *client)
 	mutex_lock(&phy->common.mutex);
 	WRITE_ONCE(phy->raw_open, false);
 	mutex_unlock(&phy->common.mutex);
+	cancel_delayed_work_sync(&phy->raw_idle_work);
 
 	skb_queue_purge(&phy->rx_queue);
 	wake_up_interruptible_all(&phy->rx_wait);
 
 	s3fwrn5_remove(phy->common.ndev);
 }
+
+static int s3fwrn5_i2c_suspend(struct device *dev)
+{
+	struct s3fwrn5_i2c_phy *phy = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&phy->raw_idle_work);
+	s3fwrn5_i2c_raw_sleep(phy);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(s3fwrn5_i2c_pm_ops, s3fwrn5_i2c_suspend, NULL);
 
 static const struct i2c_device_id s3fwrn5_i2c_id_table[] = {
 	{ .name = S3FWRN5_I2C_DRIVER_NAME },
@@ -480,6 +530,7 @@ static struct i2c_driver s3fwrn5_i2c_driver = {
 	.driver = {
 		.name = S3FWRN5_I2C_DRIVER_NAME,
 		.of_match_table = of_match_ptr(of_s3fwrn5_i2c_match),
+		.pm = pm_sleep_ptr(&s3fwrn5_i2c_pm_ops),
 	},
 	.probe = s3fwrn5_i2c_probe,
 	.remove = s3fwrn5_i2c_remove,
