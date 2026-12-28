@@ -1472,6 +1472,7 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	pci_set_power_state(pdev, PCI_D0);
 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
 	pci_restore_state(pdev);
+	pci_set_master(pdev);
 
 	if (!mhi_pci_is_alive(mhi_cntrl))
 		goto err_try_reset;
