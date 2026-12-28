@@ -642,6 +642,15 @@ config CHARGER_MAX77705
 	help
 	  Say Y to enable support for the Maxim MAX77705 battery charger.
 
+config CHARGER_P9320
+	tristate "IDT P9320 wireless power receiver and transmitter"
+	depends on I2C && GPIOLIB && REGULATOR
+	select REGMAP_I2C
+	help
+	  Say M or Y here to enable support for the IDT P9320 wireless power
+	  chip found on Samsung phones. It charges the battery from a wireless
+	  pad and can share power with another device.
+
 config CHARGER_MAX77759
 	tristate "Maxim MAX77759 battery charger driver"
 	depends on MFD_MAX77759 && REGULATOR
