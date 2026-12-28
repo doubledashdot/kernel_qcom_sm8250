@@ -76,6 +76,7 @@ struct imx555_mode {
 	u32 fps;	/* nominal frame rate at default vblank */
 	u32 exposure_offset; /* vts - max exposure, from the stock table */
 	bool dual_exposure;
+	u8 revision;	/* the only sensor revision with this mode, or 0 */
 	const struct cci_reg_sequence *regs;
 	u32 num_regs;
 	const struct imx555_mode *fast;	/* same image at a higher frame rate */
@@ -83,6 +84,17 @@ struct imx555_mode {
 
 /* Keep the binned modes together at the end of the table. */
 #define IMX555_FIRST_BINNED_MODE 2
+
+static const struct imx555_mode imx555_mode_uhd120 = {
+	.width = 4032, .height = 2268,
+	.hts = 11440, .vts = 3188,
+	.pixel_rate = 11440ULL * 3188 * 120,
+	.fps = 120, .exposure_offset = 32,
+	.dual_exposure = true,
+	.revision = 48,
+	.regs = imx555_mode_4032x2268_120fps,
+	.num_regs = ARRAY_SIZE(imx555_mode_4032x2268_120fps),
+};
 
 static const struct imx555_mode imx555_mode_uhd60 = {
 	.width = 4032, .height = 2268,
@@ -92,6 +104,7 @@ static const struct imx555_mode imx555_mode_uhd60 = {
 	.dual_exposure = true,
 	.regs = imx555_mode_4032x2268_60fps,
 	.num_regs = ARRAY_SIZE(imx555_mode_4032x2268_60fps),
+	.fast = &imx555_mode_uhd120,
 };
 
 static const struct imx555_mode imx555_modes[] = {
@@ -339,10 +352,15 @@ static const struct cci_reg_sequence *imx555_init_table(int revision, u32 *num_r
 	}
 }
 
+static int imx555_revision(struct imx555 *sensor)
+{
+	return READ_ONCE(imx555_sensor_version) ?: sensor->revision;
+}
+
 static int imx555_setup(struct imx555 *sensor)
 {
 	const struct cci_reg_sequence *init;
-	int revision = READ_ONCE(imx555_sensor_version) ?: sensor->revision;
+	int revision = imx555_revision(sensor);
 	u32 num_init;
 	int ret = 0;
 
@@ -443,10 +461,22 @@ static int imx555_enum_frame_size(struct v4l2_subdev *sd,
 	return 0;
 }
 
+/* The next faster variant of a mode that this sensor has, or NULL. */
+static const struct imx555_mode *imx555_faster(struct imx555 *sensor,
+					       const struct imx555_mode *mode)
+{
+	const struct imx555_mode *fast = mode->fast;
+
+	if (fast && fast->revision && fast->revision != imx555_revision(sensor))
+		return NULL;
+	return fast;
+}
+
 static int imx555_enum_frame_interval(struct v4l2_subdev *sd,
 				      struct v4l2_subdev_state *state,
 				      struct v4l2_subdev_frame_interval_enum *fie)
 {
+	struct imx555 *sensor = to_imx555(sd);
 	unsigned int i;
 
 	if (fie->code != MEDIA_BUS_FMT_SGRBG10_1X10)
@@ -454,10 +484,15 @@ static int imx555_enum_frame_interval(struct v4l2_subdev *sd,
 
 	for (i = imx555_first_mode(); i < ARRAY_SIZE(imx555_modes); i++) {
 		const struct imx555_mode *mode = &imx555_modes[i];
-		u32 fps = mode->fast ? mode->fast->fps : mode->fps;
+		const struct imx555_mode *fast = mode;
+		u32 fps;
 
 		if (fie->width != mode->width || fie->height != mode->height)
 			continue;
+
+		while (imx555_faster(sensor, fast))
+			fast = imx555_faster(sensor, fast);
+		fps = fast->fps;
 
 		/* Double the frame length at each step down to 30 fps. */
 		if (fie->index >= 32 || (fps >> fie->index) < 30)
@@ -518,9 +553,9 @@ static int imx555_set_frame_interval(struct v4l2_subdev *sd,
 	/* Mode tables are only (re)applied in s_stream(). */
 	if (!sensor->streaming) {
 		mode = imx555_find_mode(sensor->mode->width, sensor->mode->height);
-		if (mode->fast &&
-		    fi->interval.denominator > (u64)fi->interval.numerator * mode->fps)
-			mode = mode->fast;
+		while (imx555_faster(sensor, mode) &&
+		       fi->interval.denominator > (u64)fi->interval.numerator * mode->fps)
+			mode = imx555_faster(sensor, mode);
 		if (mode != sensor->mode) {
 			sensor->mode = mode;
 			imx555_update_ctrl_ranges(sensor);
@@ -552,8 +587,8 @@ static int imx555_set_format(struct v4l2_subdev *sd,
 	const struct imx555_mode *mode;
 
 	mode = imx555_find_mode(fmt->format.width, fmt->format.height);
-	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && mode != sensor->mode &&
-	    mode->fast != sensor->mode) {
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    (mode->width != sensor->mode->width || mode->height != sensor->mode->height)) {
 		/* Mode tables are only (re)applied in s_stream(). */
 		if (sensor->streaming)
 			return -EBUSY;
