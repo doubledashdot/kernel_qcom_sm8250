@@ -1173,7 +1173,14 @@ static const struct cci_reg_sequence imx616_1632x1224_regs[] = {
 	{ CCI_REG8(0x4035), 0xcc },
 };
 
-/* The whole width of the sensor without binning, remosaiced by the sensor. */
+/*
+ * The whole width of the sensor without binning, remosaiced by the sensor.
+ *
+ * Stock sets 0x3621 as well: gains against the uneven sensitivity of the four
+ * pixels under each colour filter, by region of the image. They come from a
+ * table that has to be written to the sensor first. Without it they are
+ * arbitrary, and tint large spots by 10% and more.
+ */
 static const struct cci_reg_sequence imx616_6528x3672_regs[] = {
 	{ CCI_REG8(0x0112), 0x0a },
 	{ CCI_REG8(0x0113), 0x0a },
@@ -1224,7 +1231,7 @@ static const struct cci_reg_sequence imx616_6528x3672_regs[] = {
 	{ CCI_REG8(0x030f), 0x15 },
 	{ CCI_REG8(0x0310), 0x01 },
 	{ CCI_REG8(0x3620), 0x01 },
-	{ CCI_REG8(0x3621), 0x01 },
+	{ CCI_REG8(0x3621), 0x00 },	/* see above */
 	{ CCI_REG8(0x3c12), 0x62 },
 	{ CCI_REG8(0x3c13), 0x32 },
 	{ CCI_REG8(0x3c14), 0x20 },
@@ -1323,7 +1330,7 @@ static const struct cci_reg_sequence imx616_3840x2160_regs[] = {
 	{ CCI_REG8(0x030f), 0x15 },
 	{ CCI_REG8(0x0310), 0x01 },
 	{ CCI_REG8(0x3620), 0x01 },
-	{ CCI_REG8(0x3621), 0x01 },
+	{ CCI_REG8(0x3621), 0x00 },	/* see above */
 	{ CCI_REG8(0x3c12), 0x62 },
 	{ CCI_REG8(0x3c13), 0x32 },
 	{ CCI_REG8(0x3c14), 0x20 },
