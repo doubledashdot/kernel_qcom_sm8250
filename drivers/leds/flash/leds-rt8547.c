@@ -148,7 +148,6 @@ static int rt8547_probe(struct platform_device *pdev)
 
 	rt->cdev.max_brightness = max_ua / RT8547_TORCH_STEP_UA;
 	rt->cdev.brightness_set_blocking = rt8547_brightness_set;
-	rt->cdev.flags = LED_CORE_SUSPENDRESUME;
 	init_data.fwnode = child;
 	init_data.devicename = NULL;
 	init_data.default_label = "flash";
