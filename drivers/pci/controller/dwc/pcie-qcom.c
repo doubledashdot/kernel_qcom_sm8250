@@ -1636,6 +1636,10 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 
 	pp->bridge->reset_root_port = qcom_pcie_reset_root_port;
 
+	if (pcie->global_irq)
+		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
+			       pcie->parf + PARF_INT_ALL_MASK);
+
 	return 0;
 
 err_assert_reset:
@@ -1660,6 +1664,11 @@ static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
 
 	qcom_pcie_perst_assert(pcie);
+
+	if (pcie->global_irq) {
+		writel_relaxed(0, pcie->parf + PARF_INT_ALL_MASK);
+		writel(~0, pcie->parf + PARF_INT_ALL_CLEAR);
+	}
 
 	if (!pci->pp.skip_pwrctrl_off) {
 		/*
@@ -2015,14 +2024,6 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	ret = dw_pcie_setup_rc(pp);
 	if (ret)
 		return ret;
-
-	/*
-	 * Re-enable global IRQ events as the PARF_INT_ALL_MASK register is
-	 * non-sticky.
-	 */
-	if (pcie->global_irq)
-		writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
-				pcie->parf + PARF_INT_ALL_MASK);
 
 	qcom_pcie_start_link(pci);
 
