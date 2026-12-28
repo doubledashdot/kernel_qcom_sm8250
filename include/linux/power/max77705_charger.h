@@ -92,6 +92,7 @@
 #define MAX77705_B2SOVRC_4_5A		6
 #define MAX77705_B2SOVRC_4_8A		8
 #define MAX77705_B2SOVRC_5_0A		9
+#define MAX77705_UNO_ILIM_1500		7
 
 /* MAX77705_CHG_CNFG_06 */
 #define MAX77705_WDTCLR_SHIFT		0
@@ -125,6 +126,16 @@
 
 #define AICL_WORK_DELAY_MS		100
 
+#define MAX77705_WCIN_LIM_FLOOR		7
+#define MAX77705_WCIN_LIM_400		15
+#define MAX77705_WCIN_LIM_800		31
+#define MAX77705_WCIN_LIM_STEP		2
+#define WCIN_WORK_DELAY_MS		500
+
+#define MAX77705_UNO_MIN_UV		5000000
+#define MAX77705_UNO_STEP_UV		100000
+#define MAX77705_UNO_N_VOLTAGES		26
+
 /* uA */
 #define MAX77705_CURRENT_CHGIN_STEP	25000
 #define MAX77705_CURRENT_CHG_STEP	50000
@@ -150,6 +161,7 @@ enum max77705_field_idx {
 	MAX77705_SYS_TRACK,
 	MAX77705_TO,
 	MAX77705_TO_TIME,
+	MAX77705_UNO_ILIM,
 	MAX77705_VBYPSET,
 	MAX77705_VCHGIN,
 	MAX77705_WCIN,
@@ -168,6 +180,7 @@ static const struct reg_field max77705_reg_field[MAX77705_N_REGMAP_FIELDS] = {
 	[MAX77705_SYS_TRACK]		= REG_FIELD(MAX77705_CHG_REG_CNFG_03,   7, 7),
 	[MAX77705_CHG_CV_PRM]		= REG_FIELD(MAX77705_CHG_REG_CNFG_04,   0, 5),
 	[MAX77705_REG_B2SOVRC]		= REG_FIELD(MAX77705_CHG_REG_CNFG_05,   0, 3),
+	[MAX77705_UNO_ILIM]		= REG_FIELD(MAX77705_CHG_REG_CNFG_05,   4, 6),
 	[MAX77705_CHGPROT]		= REG_FIELD(MAX77705_CHG_REG_CNFG_06,   2, 3),
 	[MAX77705_LX_SLOPE]		= REG_FIELD(MAX77705_CHG_REG_CNFG_06,   5, 6),
 	[MAX77705_REG_FSW]		= REG_FIELD(MAX77705_CHG_REG_CNFG_08,   0, 1),
@@ -187,9 +200,12 @@ struct max77705_charger_data {
 	struct power_supply_battery_info *bat_info;
 	struct workqueue_struct *wqueue;
 	struct work_struct	chgin_work;
+	struct delayed_work	wcin_work;
 	struct power_supply	*psy_chg;
 	struct mutex		mode_lock;
 	bool			otg_enabled;
+	struct regulator_dev	*uno_rdev;
+	bool			uno_enabled;
 };
 
 #endif /* __MAX77705_CHARGER_H */

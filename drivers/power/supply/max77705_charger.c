@@ -45,26 +45,32 @@ static enum power_supply_property max77705_charger_props[] = {
 static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
 {
 	struct max77705_charger_data *chg = irq_drv_data;
-	unsigned int regval, irq_status;
+	enum max77705_field_idx fidx = MAX77705_CHG_CHGIN_LIM;
+	unsigned int regval, irq_status, floor = 0x10;
 	int err;
 
 	err = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &irq_status);
 	if (err < 0)
 		return IRQ_HANDLED;
 
+	if (!(irq_status & MAX77705_CHGIN_OK) && (irq_status & MAX77705_WCIN_OK)) {
+		fidx = MAX77705_CHG_WCIN;
+		floor = MAX77705_WCIN_LIM_FLOOR;
+	}
+
 	// irq is fiered at the end of current decrease sequence too
 	// early check AICL_I bit to guard against that excess irq call
 	while (!(irq_status & BIT(MAX77705_AICL_I))) {
-		err = regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &regval);
+		err = regmap_field_read(chg->rfield[fidx], &regval);
 		if (err < 0)
 			return IRQ_HANDLED;
 
-		if (regval <= 0x10)
+		if (regval <= floor)
 			break;
 
 		regval--;
 
-		err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], regval);
+		err = regmap_field_write(chg->rfield[fidx], regval);
 		if (err < 0)
 			return IRQ_HANDLED;
 
@@ -82,6 +88,16 @@ static irqreturn_t max77705_chgin_irq(int irq, void *irq_drv_data)
 {
 	struct max77705_charger_data *chg = irq_drv_data;
 
+	queue_work(chg->wqueue, &chg->chgin_work);
+
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t max77705_wcin_irq(int irq, void *irq_drv_data)
+{
+	struct max77705_charger_data *chg = irq_drv_data;
+
+	mod_delayed_work(chg->wqueue, &chg->wcin_work, 0);
 	queue_work(chg->wqueue, &chg->chgin_work);
 
 	return IRQ_HANDLED;
@@ -138,6 +154,21 @@ static int max77705_get_online(struct regmap *regmap, int *val)
 		return ret;
 
 	*val = !!(data & MAX77705_CHGIN_OK);
+
+	return 0;
+}
+
+static int max77705_get_inputs(struct max77705_charger_data *chg, unsigned int *val)
+{
+	int ret;
+
+	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, val);
+	if (ret < 0)
+		return ret;
+
+	*val &= MAX77705_CHGIN_OK | MAX77705_WCIN_OK;
+	if (chg->uno_enabled)
+		*val &= ~MAX77705_WCIN_OK;
 
 	return 0;
 }
@@ -206,10 +237,9 @@ static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
-	unsigned int reg_data, chg_en, mode = MAX77705_CHG_MASK;
-	int is_online = 0;
+	unsigned int reg_data, chg_en, inputs, mode = MAX77705_CHG_MASK;
 
-	if (!max77705_get_online(regmap, &is_online) && !is_online) {
+	if (!max77705_get_inputs(chg, &inputs) && !inputs) {
 		*val = POWER_SUPPLY_STATUS_DISCHARGING;
 		return 0;
 	}
@@ -511,21 +541,55 @@ static void max77705_chgin_isr_work(struct work_struct *work)
 {
 	struct max77705_charger_data *chg =
 		container_of(work, struct max77705_charger_data, chgin_work);
-	int is_online = 0;
+	bool uno_lost = false;
+	unsigned int inputs;
 
-	/* Restore normal charging mode when VBUS disappears so bypass never persists unplugged. */
-	if (!max77705_get_online(chg->regmap, &is_online) && !is_online) {
-		mutex_lock(&chg->mode_lock);
-		if (!chg->otg_enabled) {
+	mutex_lock(&chg->mode_lock);
+	if (!max77705_get_inputs(chg, &inputs)) {
+		uno_lost = chg->uno_enabled && inputs;
+		if (uno_lost || (!inputs && !chg->otg_enabled && !chg->uno_enabled)) {
 			regmap_field_write(chg->rfield[MAX77705_CHGPROT],
 					   MAX77705_CHGPROT_UNLOCKED);
 			regmap_field_write(chg->rfield[MAX77705_MODE],
 					   MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
 		}
-		mutex_unlock(&chg->mode_lock);
+		if (uno_lost) {
+			regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
+			chg->uno_enabled = false;
+		}
 	}
+	mutex_unlock(&chg->mode_lock);
+
+	if (uno_lost)
+		regulator_notifier_call_chain(chg->uno_rdev,
+					      REGULATOR_EVENT_FORCE_DISABLE, NULL);
 
 	power_supply_changed(chg->psy_chg);
+}
+
+static void max77705_wcin_work(struct work_struct *work)
+{
+	struct max77705_charger_data *chg =
+		container_of(work, struct max77705_charger_data, wcin_work.work);
+	unsigned int status, limit;
+
+	if (regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &status))
+		return;
+
+	if (chg->uno_enabled || !(status & MAX77705_WCIN_OK)) {
+		regmap_field_write(chg->rfield[MAX77705_CHG_WCIN], MAX77705_WCIN_LIM_400);
+		return;
+	}
+
+	if (!(status & MAX77705_AICL_OK) ||
+	    regmap_field_read(chg->rfield[MAX77705_CHG_WCIN], &limit) ||
+	    limit >= MAX77705_WCIN_LIM_800)
+		return;
+
+	limit = min(limit + MAX77705_WCIN_LIM_STEP, MAX77705_WCIN_LIM_800);
+	regmap_field_write(chg->rfield[MAX77705_CHG_WCIN], limit);
+	queue_delayed_work(chg->wqueue, &chg->wcin_work,
+			   msecs_to_jiffies(WCIN_WORK_DELAY_MS));
 }
 
 static int max77705_charger_initialize(struct max77705_charger_data *chg)
@@ -612,6 +676,10 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 	if (err)
 		goto err;
 
+	err = regmap_field_write(chg->rfield[MAX77705_CHG_WCIN], MAX77705_WCIN_LIM_400);
+	if (err)
+		goto err;
+
 	/* Watchdog timer */
 	regmap_update_bits(regmap, MAX77705_CHG_REG_CNFG_00,
 				MAX77705_WDTEN_MASK, 0);
@@ -651,11 +719,22 @@ err:
 static int max77705_otg_vbus_enable(struct regulator_dev *rdev)
 {
 	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	bool uno_lost;
 	int ret;
 
 	mutex_lock(&chg->mode_lock);
+	uno_lost = chg->uno_enabled;
 	ret = regmap_field_write(chg->rfield[MAX77705_CHGPROT],
 				 MAX77705_CHGPROT_UNLOCKED);
+	if (!ret && uno_lost)
+		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
+					 MAX77705_BUCK_MASK);
+	if (!ret)
+		ret = regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
+	if (!ret && uno_lost) {
+		chg->uno_enabled = false;
+		msleep(50);
+	}
 	if (!ret)
 		ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 0);
 	if (!ret)
@@ -663,7 +742,12 @@ static int max77705_otg_vbus_enable(struct regulator_dev *rdev)
 					 MAX77705_OTG_CTRL | MAX77705_BUCK_MASK);
 	if (!ret)
 		chg->otg_enabled = true;
+	uno_lost = uno_lost && !chg->uno_enabled;
 	mutex_unlock(&chg->mode_lock);
+
+	if (uno_lost)
+		regulator_notifier_call_chain(chg->uno_rdev,
+					      REGULATOR_EVENT_FORCE_DISABLE, NULL);
 	power_supply_changed(chg->psy_chg);
 
 	return ret;
@@ -717,6 +801,105 @@ static const struct regulator_desc max77705_otg_vbus_desc = {
 	.ops = &max77705_otg_vbus_ops,
 	.fixed_uV = 5000000,
 	.n_voltages = 1,
+};
+
+static int max77705_uno_enable(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	unsigned int inputs;
+	int ret;
+
+	mutex_lock(&chg->mode_lock);
+	ret = max77705_get_inputs(chg, &inputs);
+	if (!ret && (inputs || chg->otg_enabled))
+		ret = -EBUSY;
+	if (!ret)
+		ret = regmap_field_write(chg->rfield[MAX77705_CHGPROT],
+					 MAX77705_CHGPROT_UNLOCKED);
+	if (!ret)
+		ret = regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
+	if (!ret)
+		ret = regmap_field_write(chg->rfield[MAX77705_UNO_ILIM],
+					 MAX77705_UNO_ILIM_1500);
+	if (!ret)
+		ret = regmap_field_write(chg->rfield[MAX77705_MODE], MAX77705_BOOST_MASK);
+	if (!ret)
+		chg->uno_enabled = true;
+	mutex_unlock(&chg->mode_lock);
+
+	return ret;
+}
+
+static int max77705_uno_disable(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	int ret = 0;
+
+	mutex_lock(&chg->mode_lock);
+	if (chg->uno_enabled) {
+		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
+					 MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
+		if (!ret)
+			ret = regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
+		if (!ret)
+			chg->uno_enabled = false;
+	}
+	mutex_unlock(&chg->mode_lock);
+
+	return ret;
+}
+
+static int max77705_uno_is_enabled(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+
+	return chg->uno_enabled;
+}
+
+static int max77705_uno_set_voltage_sel(struct regulator_dev *rdev, unsigned int sel)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	int ret = -EBUSY;
+
+	mutex_lock(&chg->mode_lock);
+	if (chg->uno_enabled)
+		ret = regmap_field_write(chg->rfield[MAX77705_VBYPSET], sel);
+	mutex_unlock(&chg->mode_lock);
+
+	return ret;
+}
+
+static int max77705_uno_get_voltage_sel(struct regulator_dev *rdev)
+{
+	struct max77705_charger_data *chg = rdev_get_drvdata(rdev);
+	unsigned int sel;
+	int ret;
+
+	ret = regmap_field_read(chg->rfield[MAX77705_VBYPSET], &sel);
+
+	return ret ? ret : sel;
+}
+
+static const struct regulator_ops max77705_uno_ops = {
+	.enable = max77705_uno_enable,
+	.disable = max77705_uno_disable,
+	.is_enabled = max77705_uno_is_enabled,
+	.list_voltage = regulator_list_voltage_linear,
+	.map_voltage = regulator_map_voltage_linear,
+	.set_voltage_sel = max77705_uno_set_voltage_sel,
+	.get_voltage_sel = max77705_uno_get_voltage_sel,
+};
+
+static const struct regulator_desc max77705_uno_desc = {
+	.name = "max77705-uno",
+	.of_match = "uno",
+	.regulators_node = "regulators",
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.ops = &max77705_uno_ops,
+	.min_uV = MAX77705_UNO_MIN_UV,
+	.uV_step = MAX77705_UNO_STEP_UV,
+	.n_voltages = MAX77705_UNO_N_VOLTAGES,
 };
 
 static int max77705_charger_probe(struct i2c_client *i2c)
@@ -778,9 +961,25 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to initialize interrupt work\n");
 
+	ret = devm_delayed_work_autocancel(dev, &chg->wcin_work, max77705_wcin_work);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to initialize wireless input work\n");
+
 	ret = max77705_charger_initialize(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to initialize charger IC\n");
+
+	{
+		struct regulator_config rcfg = {
+			.dev = dev,
+			.driver_data = chg,
+		};
+
+		chg->uno_rdev = devm_regulator_register(dev, &max77705_uno_desc, &rcfg);
+		if (IS_ERR(chg->uno_rdev))
+			return dev_err_probe(dev, PTR_ERR(chg->uno_rdev),
+					     "failed to register uno regulator\n");
+	}
 
 	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_CHGIN_I),
 					NULL, max77705_chgin_irq,
@@ -788,6 +987,15 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 					"chgin-irq", chg);
 	if (ret)
 		return ret;
+
+	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_WCIN_I),
+					NULL, max77705_wcin_irq,
+					IRQF_TRIGGER_NONE,
+					"wcin-irq", chg);
+	if (ret)
+		return ret;
+
+	queue_delayed_work(chg->wqueue, &chg->wcin_work, 0);
 
 	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_AICL_I),
 					NULL, max77705_aicl_irq,
@@ -835,7 +1043,7 @@ static ssize_t bypass_charging_show(struct device *dev,
 
 	return sysfs_emit(buf, "%d\n",
 			 (!(mode & MAX77705_CHG_MASK) && (mode & MAX77705_BUCK_MASK) &&
-			  !chg->otg_enabled) ? 1 : 0);
+			  !chg->otg_enabled && !chg->uno_enabled) ? 1 : 0);
 }
 
 static ssize_t bypass_charging_store(struct device *dev,
@@ -851,7 +1059,7 @@ static ssize_t bypass_charging_store(struct device *dev,
 		return ret;
 
 	mutex_lock(&chg->mode_lock);
-	if (chg->otg_enabled) {
+	if (chg->otg_enabled || chg->uno_enabled) {
 		mutex_unlock(&chg->mode_lock);
 		return -EBUSY;
 	}
@@ -887,10 +1095,12 @@ static void max77705_charger_shutdown(struct i2c_client *client)
 
 	mutex_lock(&chg->mode_lock);
 	chg->otg_enabled = false;
+	chg->uno_enabled = false;
 	regmap_field_write(chg->rfield[MAX77705_CHGPROT],
 			   MAX77705_CHGPROT_UNLOCKED);
 	regmap_field_write(chg->rfield[MAX77705_MODE],
 			   MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
+	regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
 	regmap_field_write(chg->rfield[MAX77705_CHG_EN], 1);
 	mutex_unlock(&chg->mode_lock);
 }
