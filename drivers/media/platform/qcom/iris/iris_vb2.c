@@ -275,8 +275,12 @@ int iris_vb2_buf_prepare(struct vb2_buffer *vb)
 		if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 		    vb2_plane_size(vb, 0) < iris_get_buffer_size(inst, BUF_OUTPUT))
 			return -EINVAL;
+		/*
+		 * A decoder learns the real resolution from the bitstream, after
+		 * the input buffers were allocated: go by the negotiated size.
+		 */
 		if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
-		    vb2_plane_size(vb, 0) < iris_get_buffer_size(inst, BUF_INPUT))
+		    vb2_plane_size(vb, 0) < inst->fmt_src->fmt.pix_mp.plane_fmt[0].sizeimage)
 			return -EINVAL;
 	}
 	return 0;
