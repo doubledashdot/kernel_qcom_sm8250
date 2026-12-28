@@ -78,10 +78,21 @@ struct imx555_mode {
 	bool dual_exposure;
 	const struct cci_reg_sequence *regs;
 	u32 num_regs;
+	const struct imx555_mode *fast;	/* same image at a higher frame rate */
 };
 
 /* Keep the binned modes together at the end of the table. */
 #define IMX555_FIRST_BINNED_MODE 2
+
+static const struct imx555_mode imx555_mode_uhd60 = {
+	.width = 4032, .height = 2268,
+	.hts = 11440, .vts = 6376,
+	.pixel_rate = 11440ULL * 6376 * 60,
+	.fps = 60, .exposure_offset = 32,
+	.dual_exposure = true,
+	.regs = imx555_mode_4032x2268_60fps,
+	.num_regs = ARRAY_SIZE(imx555_mode_4032x2268_60fps),
+};
 
 static const struct imx555_mode imx555_modes[] = {
 	{
@@ -101,6 +112,7 @@ static const struct imx555_mode imx555_modes[] = {
 		.dual_exposure = true,
 		.regs = imx555_mode_4032x2268,
 		.num_regs = ARRAY_SIZE(imx555_mode_4032x2268),
+		.fast = &imx555_mode_uhd60,
 	},
 	[IMX555_FIRST_BINNED_MODE] = {
 		/*
@@ -442,16 +454,17 @@ static int imx555_enum_frame_interval(struct v4l2_subdev *sd,
 
 	for (i = imx555_first_mode(); i < ARRAY_SIZE(imx555_modes); i++) {
 		const struct imx555_mode *mode = &imx555_modes[i];
+		u32 fps = mode->fast ? mode->fast->fps : mode->fps;
 
 		if (fie->width != mode->width || fie->height != mode->height)
 			continue;
 
 		/* Double the frame length at each step down to 30 fps. */
-		if (fie->index >= 32 || (mode->fps >> fie->index) < 30)
+		if (fie->index >= 32 || (fps >> fie->index) < 30)
 			return -EINVAL;
 
 		fie->interval.numerator = 1;
-		fie->interval.denominator = mode->fps >> fie->index;
+		fie->interval.denominator = fps >> fie->index;
 		return 0;
 	}
 
@@ -480,12 +493,21 @@ static int imx555_get_frame_interval(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static const struct imx555_mode *imx555_find_mode(u32 width, u32 height)
+{
+	unsigned int first = imx555_first_mode();
+
+	return v4l2_find_nearest_size(imx555_modes + first,
+				      ARRAY_SIZE(imx555_modes) - first,
+				      width, height, width, height);
+}
+
 static int imx555_set_frame_interval(struct v4l2_subdev *sd,
 				     struct v4l2_subdev_state *state,
 				     struct v4l2_subdev_frame_interval *fi)
 {
 	struct imx555 *sensor = to_imx555(sd);
-	const struct imx555_mode *mode = sensor->mode;
+	const struct imx555_mode *mode;
 	u64 hts, denominator, vts;
 	int ret;
 
@@ -493,6 +515,19 @@ static int imx555_set_frame_interval(struct v4l2_subdev *sd,
 	    !fi->interval.numerator || !fi->interval.denominator)
 		return -EINVAL;
 
+	/* Mode tables are only (re)applied in s_stream(). */
+	if (!sensor->streaming) {
+		mode = imx555_find_mode(sensor->mode->width, sensor->mode->height);
+		if (mode->fast &&
+		    fi->interval.denominator > (u64)fi->interval.numerator * mode->fps)
+			mode = mode->fast;
+		if (mode != sensor->mode) {
+			sensor->mode = mode;
+			imx555_update_ctrl_ranges(sensor);
+		}
+	}
+
+	mode = sensor->mode;
 	hts = mode->width + sensor->hblank->val;
 	denominator = hts * fi->interval.denominator;
 	vts = mul_u64_add_u64_div_u64(mode->pixel_rate, fi->interval.numerator,
@@ -507,15 +542,6 @@ static int imx555_set_frame_interval(struct v4l2_subdev *sd,
 	return imx555_get_frame_interval(sd, state, fi);
 }
 
-static const struct imx555_mode *imx555_find_mode(u32 width, u32 height)
-{
-	unsigned int first = imx555_first_mode();
-
-	return v4l2_find_nearest_size(imx555_modes + first,
-				      ARRAY_SIZE(imx555_modes) - first,
-				      width, height, width, height);
-}
-
 static int imx555_set_format(struct v4l2_subdev *sd,
 			     const struct v4l2_subdev_client_info *ci,
 			     struct v4l2_subdev_state *state,
@@ -526,7 +552,8 @@ static int imx555_set_format(struct v4l2_subdev *sd,
 	const struct imx555_mode *mode;
 
 	mode = imx555_find_mode(fmt->format.width, fmt->format.height);
-	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && mode != sensor->mode) {
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && mode != sensor->mode &&
+	    mode->fast != sensor->mode) {
 		/* Mode tables are only (re)applied in s_stream(). */
 		if (sensor->streaming)
 			return -EBUSY;
