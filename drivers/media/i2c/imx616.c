@@ -970,7 +970,7 @@ static const struct cci_reg_sequence imx616_3264x2448_regs[] = {
 	{ CCI_REG8(0x323c), 0x00 },
 	{ CCI_REG8(0x323e), 0x00 },
 	{ CCI_REG8(0x323f), 0x00 },
-	{ CCI_REG8(0x0b06), 0x00 },
+	{ CCI_REG8(0x0b06), 0x01 },
 };
 
 static const struct cci_reg_sequence imx616_3264x1836_regs[] = {
@@ -1068,7 +1068,7 @@ static const struct cci_reg_sequence imx616_3264x1836_regs[] = {
 	{ CCI_REG8(0x323c), 0x00 },
 	{ CCI_REG8(0x323e), 0x00 },
 	{ CCI_REG8(0x323f), 0x00 },
-	{ CCI_REG8(0x0b06), 0x00 },
+	{ CCI_REG8(0x0b06), 0x01 },
 };
 
 static const struct cci_reg_sequence imx616_1632x1224_regs[] = {
@@ -1166,7 +1166,7 @@ static const struct cci_reg_sequence imx616_1632x1224_regs[] = {
 	{ CCI_REG8(0x323c), 0x00 },
 	{ CCI_REG8(0x323e), 0x00 },
 	{ CCI_REG8(0x323f), 0x00 },
-	{ CCI_REG8(0x0b06), 0x00 },
+	{ CCI_REG8(0x0b06), 0x01 },
 	{ CCI_REG8(0x3e20), 0x01 },
 	{ CCI_REG8(0x3e3b), 0x00 },
 	{ CCI_REG8(0x4034), 0x00 },
