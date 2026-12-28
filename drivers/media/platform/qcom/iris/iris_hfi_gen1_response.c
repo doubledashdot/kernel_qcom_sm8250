@@ -12,6 +12,10 @@
 #include "iris_vdec.h"
 #include "iris_vpu_buffer.h"
 
+/* MaxDpbMbs of levels 6 to 6.2, and the most frames of any level (table A-1) */
+#define H264_MAX_DPB_MBS	696320
+#define H264_MAX_DPB_FRAMES	16
+
 static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 					      struct hfi_msg_event_notify_pkt *pkt)
 {
@@ -34,7 +38,7 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 	struct hfi_framesize *frame_sz;
 	struct vb2_queue *dst_q;
 	struct v4l2_ctrl *ctrl;
-	u32 full_range, ptype;
+	u32 full_range, max_refs, ptype;
 
 	do {
 		ptype = *((u32 *)data_ptr);
@@ -157,6 +161,11 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 
 	switch (inst->codec) {
 	case V4L2_PIX_FMT_H264:
+		/* As many reference frames as any level allows for this size */
+		max_refs = H264_MAX_DPB_MBS / max(iris_get_mbpf(inst), 1);
+		max_refs = min(max_refs, H264_MAX_DPB_FRAMES);
+		inst->fw_min_count = max_t(u32, event.buf_count, max_refs + 2);
+		break;
 	case V4L2_PIX_FMT_HEVC:
 		inst->fw_min_count = max_t(u32, event.buf_count, 18);
 		break;
