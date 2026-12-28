@@ -2264,6 +2264,27 @@ static int ath11k_core_start_firmware(struct ath11k_base *ab,
 	return ret;
 }
 
+static void ath11k_core_enable_idle_ps(struct ath11k_base *ab)
+{
+	struct ath11k_pdev *pdev;
+	int i, ret;
+
+	if (!ab->hw_params.idle_ps)
+		return;
+
+	for (i = 0; i < ab->num_radios; i++) {
+		pdev = &ab->pdevs[i];
+		if (!pdev->ar)
+			continue;
+
+		ret = ath11k_wmi_pdev_set_param(pdev->ar,
+						WMI_PDEV_PARAM_IDLE_PS_CONFIG,
+						1, pdev->pdev_id);
+		if (ret)
+			ath11k_warn(ab, "failed to enable idle ps: %d\n", ret);
+	}
+}
+
 int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab)
 {
 	int ret;
@@ -2316,6 +2337,7 @@ int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab)
 		goto err_core_stop;
 	}
 	ath11k_hif_irq_enable(ab);
+	ath11k_core_enable_idle_ps(ab);
 	mutex_unlock(&ab->core_lock);
 
 	return 0;
