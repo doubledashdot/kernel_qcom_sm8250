@@ -562,6 +562,8 @@ static u32 iris_hfi_gen1_h264_level(u32 v4l2_lvl)
 		return HFI_H264_LEVEL_5;
 	case V4L2_MPEG_VIDEO_H264_LEVEL_5_1:
 		return HFI_H264_LEVEL_51;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_6_0:
+		return HFI_H264_LEVEL_6;
 	case V4L2_MPEG_VIDEO_H264_LEVEL_5_2:
 	default:
 		return HFI_H264_LEVEL_52;
