@@ -5756,8 +5756,8 @@ static int hci_dev_setup_sync(struct hci_dev *hdev)
 	 * In case any of them is set, the controller has to
 	 * start up as unconfigured.
 	 */
-	if (hci_test_quirk(hdev, HCI_QUIRK_EXTERNAL_CONFIG) ||
-	    invalid_bdaddr)
+	if (!ret && (hci_test_quirk(hdev, HCI_QUIRK_EXTERNAL_CONFIG) ||
+		     invalid_bdaddr))
 		hci_dev_set_flag(hdev, HCI_UNCONFIGURED);
 
 	/* For an unconfigured controller it is required to
