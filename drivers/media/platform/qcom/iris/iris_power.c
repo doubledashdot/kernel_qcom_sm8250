@@ -110,7 +110,12 @@ static int iris_scale_clocks(struct iris_inst *inst)
 		data_size = max(data_size, buf->data_size);
 	}
 
-	inst->max_input_data_size = data_size;
+	/*
+	 * Without a queued buffer the hardware may still work on the last one:
+	 * go on with its size until the input stops.
+	 */
+	if (data_size)
+		inst->max_input_data_size = data_size;
 	if (!inst->max_input_data_size)
 		return 0;
 
