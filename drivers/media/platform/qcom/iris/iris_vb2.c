@@ -244,6 +244,9 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 	    !V4L2_TYPE_IS_CAPTURE(q->type))
 		goto exit;
 
+	if (V4L2_TYPE_IS_OUTPUT(q->type))
+		inst->max_input_data_size = 0;
+
 	ret = iris_session_streamoff(inst, q->type);
 	if (ret)
 		goto exit;
