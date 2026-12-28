@@ -853,6 +853,7 @@ static int panel_r8q_probe(struct mipi_dsi_device *dsi)
 		.type = BACKLIGHT_RAW,
 		.brightness = S6E3FC3_MAX_BRIGHTNESS,
 		.max_brightness = S6E3FC3_MAX_BRIGHTNESS,
+		.scale = BACKLIGHT_SCALE_LINEAR,
 	};
 	struct device *dev = &dsi->dev;
 	struct s6e3fc3 *ctx;
