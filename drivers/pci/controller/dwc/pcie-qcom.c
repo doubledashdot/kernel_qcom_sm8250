@@ -2748,7 +2748,7 @@ bool qcom_pcie_drv_arm(struct pci_dev *pdev)
 }
 EXPORT_SYMBOL_GPL(qcom_pcie_drv_arm);
 
-static bool r8q_m3_poweroff;
+static bool r8q_m3_poweroff = true;
 module_param(r8q_m3_poweroff, bool, 0600);
 MODULE_PARM_DESC(r8q_m3_poweroff, "Power down PCIe2 after SDX55 M3 on r8q");
 
