@@ -431,9 +431,9 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 		goto reset_rate;
 	}
 
-	if (is_frame_rate)
-		inst->frame_rate = fps;
-	else
+	/* The rate of the raw frames also sets that of the coded ones. */
+	inst->frame_rate = fps;
+	if (!is_frame_rate)
 		inst->operating_rate = fps;
 
 	if ((s_parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && vb2_is_streaming(src_q)) ||
@@ -450,9 +450,8 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 
 reset_rate:
 	if (ret) {
-		if (is_frame_rate)
-			inst->frame_rate = default_rate;
-		else
+		inst->frame_rate = default_rate;
+		if (!is_frame_rate)
 			inst->operating_rate = default_rate;
 	}
 
