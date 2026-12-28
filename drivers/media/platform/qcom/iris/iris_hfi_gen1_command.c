@@ -8,6 +8,10 @@
 #include "iris_instance.h"
 #include "iris_vpu_buffer.h"
 
+/* 1080p at 60 fps */
+#define MAX_QUALITY_MBPF	NUM_MBS_PER_FRAME(1088, 1920)
+#define MAX_QUALITY_MBPS	(MAX_QUALITY_MBPF * 60)
+
 static u32 iris_hfi_gen1_buf_type_from_driver(enum iris_buffer_type buffer_type)
 {
 	switch (buffer_type) {
@@ -891,6 +895,13 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 	case HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME: {
 		break;
 	}
+	case HFI_PROPERTY_CONFIG_VENC_PERF_MODE: {
+		u32 *in = pdata, *mode = prop_data;
+
+		*mode = *in;
+		packet->shdr.hdr.size += sizeof(*mode);
+		break;
+	}
 	default:
 		return -EINVAL;
 	}
@@ -1197,6 +1208,19 @@ static int iris_hfi_gen1_set_frame_rate(struct iris_inst *inst, u32 plane)
 	return hfi_gen1_set_property(inst, ptype, &frate, sizeof(frate));
 }
 
+static int iris_hfi_gen1_set_perf_mode(struct iris_inst *inst, u32 plane)
+{
+	struct v4l2_pix_format_mplane *fmt = &inst->fmt_src->fmt.pix_mp;
+	u32 mbpf = NUM_MBS_PER_FRAME(fmt->height, fmt->width);
+	u32 mode = HFI_VENC_PERFMODE_MAX_QUALITY;
+
+	/* The encoder is too slow for more than this at its best quality. */
+	if (mbpf > MAX_QUALITY_MBPF || mbpf * inst->frame_rate > MAX_QUALITY_MBPS)
+		mode = HFI_VENC_PERFMODE_POWER_SAVE;
+
+	return hfi_gen1_set_property(inst, HFI_PROPERTY_CONFIG_VENC_PERF_MODE, &mode, sizeof(mode));
+}
+
 static int iris_hfi_gen1_set_alloc_mode(struct iris_inst *inst, u32 plane)
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_BUFFER_ALLOC_MODE;
@@ -1294,6 +1318,8 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 			iris_hfi_gen1_set_num_bufs},
 		{HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL,
 			iris_hfi_gen1_set_bufsize},
+		{HFI_PROPERTY_CONFIG_VENC_PERF_MODE,
+			iris_hfi_gen1_set_perf_mode},
 	};
 
 	if (inst->domain == DECODER) {
