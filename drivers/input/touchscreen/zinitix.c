@@ -4,6 +4,8 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/iio/events.h>
+#include <linux/iio/iio.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
@@ -12,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -33,6 +36,9 @@
 
 #define ZINITIX_THRESHOLD			0x0020
 
+/* Hover level of the ear detection, ZT generation only */
+#define ZINITIX_PROXIMITY_DETECT		0x0024
+
 #define ZINITIX_LARGE_PALM_REJECT_AREA_TH	0x003F
 
 #define ZINITIX_DEBUG_REG			0x0115 /* 0~7 */
@@ -48,6 +54,10 @@
 #define ZINITIX_FIRMWARE_VERSION		0x0012
 
 #define ZINITIX_USB_DETECT			0x116
+/* What the ZT generation calls the same register, a set of mode bits */
+#define ZINITIX_OPTIONAL_SETTING		0x0116
+#define ZINITIX_OPTIONAL_EAR_DETECT		BIT(6)	/* self capacitance */
+#define ZINITIX_OPTIONAL_EAR_DETECT_MUTUAL	BIT(7)	/* mutual capacitance */
 
 #define ZINITIX_MINOR_FW_VERSION		0x0121
 
@@ -115,7 +125,7 @@
 #define BIT_PT_NO_CHANGE			BIT(9)
 #define BIT_REJECT				BIT(10)
 #define BIT_PT_EXIST				BIT(11)
-#define BIT_RESERVED_2				BIT(12)
+#define BIT_PROXIMITY				BIT(12)
 #define BIT_ERROR				BIT(13)
 #define BIT_DEBUG				BIT(14)
 #define BIT_ICON_EVENT				BIT(15)
@@ -141,6 +151,8 @@
 #define ZINITIX_ZT_XY_LO_Y			GENMASK(3, 0)
 #define ZINITIX_ZT_XY_LO_X			GENMASK(7, 4)
 #define ZINITIX_ZT_EVENTS_LEFT			GENMASK(3, 0)
+#define ZINITIX_ZT_TYPE_HI			GENMASK(7, 6)	/* in strength */
+#define ZINITIX_ZT_TYPE_LO			GENMASK(7, 6)	/* in left */
 
 /* ZINITIX_ZT_EVENT_ID values */
 #define ZINITIX_ZT_EID_COORD			0
@@ -150,6 +162,16 @@
 #define ZINITIX_ZT_TOUCH_PRESS			1
 #define ZINITIX_ZT_TOUCH_MOVE			2
 #define ZINITIX_ZT_TOUCH_RELEASE		3
+
+/* Touch type, ZINITIX_ZT_TYPE_HI << 2 | ZINITIX_ZT_TYPE_LO */
+#define ZINITIX_ZT_TYPE_PROXIMITY		7
+
+/* ZINITIX_PROXIMITY_DETECT values that mean nothing is near */
+#define ZINITIX_ZT_PROXIMITY_NONE		0
+#define ZINITIX_ZT_PROXIMITY_FAR		5
+
+/* Time for user space to take over a proximity event */
+#define ZINITIX_PROXIMITY_WAKEUP_MS		500
 
 #define ZINITIX_ZT_MAX_FINGER_NUM		10
 
@@ -277,7 +299,16 @@ struct bt541_ts_data {
 	struct drm_panel_follower panel_follower;
 	bool following_panel;
 	bool panel_off;
+	bool opened;
 	bool powered;
+
+	/* Proximity detection, ZT generation only */
+	struct iio_dev *prox_dev;
+	u16 prox_mode;
+	bool prox_enabled;
+	bool prox_near;
+	bool low_power;
+	bool irq_suspended;
 };
 
 static int zinitix_read_data(struct bt541_ts_data *bt541,
@@ -450,6 +481,9 @@ static int zinitix_init_touch(struct bt541_ts_data *bt541)
 	int_flags = BIT_PT_CNT_CHANGE | BIT_DOWN | BIT_MOVE | BIT_UP;
 	if (bt541->num_keycodes)
 		int_flags |= BIT_ICON_EVENT;
+	/* Only raised while the ear detection is on. */
+	if (chip->zt_events)
+		int_flags |= BIT_PROXIMITY;
 
 	error = zinitix_write_u16(client, ZINITIX_INT_ENABLE_FLAG, int_flags);
 	if (error)
@@ -633,13 +667,60 @@ static void zinitix_report_zt_event(struct bt541_ts_data *bt541,
 	}
 }
 
+static bool zinitix_is_proximity_event(const struct zinitix_zt_event *event)
+{
+	return (FIELD_GET(ZINITIX_ZT_TYPE_HI, event->strength) << 2 |
+		FIELD_GET(ZINITIX_ZT_TYPE_LO, event->left)) ==
+	       ZINITIX_ZT_TYPE_PROXIMITY;
+}
+
+static int zinitix_report_proximity(struct bt541_ts_data *bt541, bool touched)
+{
+	enum iio_event_direction dir;
+	__le16 value;
+	u16 level;
+	bool near;
+	int error;
+
+	if (!bt541->prox_enabled)
+		return 0;
+
+	error = zinitix_read_data(bt541, ZINITIX_PROXIMITY_DETECT, &value,
+				  sizeof(value));
+	if (error)
+		return error;
+
+	level = le16_to_cpu(value);
+	near = level != ZINITIX_ZT_PROXIMITY_NONE &&
+	       level != ZINITIX_ZT_PROXIMITY_FAR;
+	dev_dbg(&bt541->client->dev, "proximity level %u%s%s\n", level,
+		touched ? ", touched" : "", bt541->low_power ? ", low power" : "");
+
+	/* A finger that uses the screen is not an ear. */
+	touched |= test_bit(BTN_TOUCH, bt541->input_dev->key);
+	if (near == bt541->prox_near || (near && touched))
+		return 0;
+
+	bt541->prox_near = near;
+	dir = near ? IIO_EV_DIR_RISING : IIO_EV_DIR_FALLING;
+	pm_wakeup_event(&bt541->client->dev, ZINITIX_PROXIMITY_WAKEUP_MS);
+	iio_push_event(bt541->prox_dev,
+		       IIO_UNMOD_EVENT_CODE(IIO_PROXIMITY, 0,
+					    IIO_EV_TYPE_THRESH, dir),
+		       iio_get_time_ns(bt541->prox_dev));
+
+	return 0;
+}
+
 /*
  * A burst is one event for every contact the controller currently sees, so
  * anything not reported here is released by input_mt_sync_frame() below.
+ * An event of the ear detection is not a contact.
  */
 static int zinitix_read_zt_events(struct bt541_ts_data *bt541)
 {
 	struct zinitix_zt_event events[ZINITIX_ZT_MAX_FINGER_NUM];
+	bool contacts = false, proximity = false, touched = false;
 	unsigned int left, i;
 	int error;
 
@@ -664,13 +745,28 @@ static int zinitix_read_zt_events(struct bt541_ts_data *bt541)
 			return error;
 	}
 
-	for (i = 0; i <= left; i++)
+	for (i = 0; i <= left; i++) {
+		dev_dbg(&bt541->client->dev, "event %u/%u: %16ph\n", i, left,
+			&events[i]);
+		if (zinitix_is_proximity_event(&events[i])) {
+			proximity = true;
+			continue;
+		}
+		if (bt541->low_power)
+			continue;
+		contacts = true;
+		if (FIELD_GET(ZINITIX_ZT_EVENT_STATUS, events[i].status) !=
+		    ZINITIX_ZT_TOUCH_NONE)
+			touched = true;
 		zinitix_report_zt_event(bt541, &events[i]);
+	}
 
-	input_mt_sync_frame(bt541->input_dev);
-	input_sync(bt541->input_dev);
+	if (contacts) {
+		input_mt_sync_frame(bt541->input_dev);
+		input_sync(bt541->input_dev);
+	}
 
-	return 0;
+	return proximity ? zinitix_report_proximity(bt541, touched) : 0;
 }
 
 static irqreturn_t zinitix_ts_irq_handler(int irq, void *bt541_handler)
@@ -772,6 +868,7 @@ static int zinitix_start(struct bt541_ts_data *bt541)
 	}
 
 	bt541->powered = true;
+	bt541->prox_mode = 0;
 	enable_irq(bt541->client->irq);
 
 	return 0;
@@ -790,6 +887,10 @@ static int zinitix_stop(struct bt541_ts_data *bt541)
 
 	disable_irq(bt541->client->irq);
 	zinitix_release_all_fingers(bt541);
+	if (bt541->low_power) {
+		disable_irq_wake(bt541->client->irq);
+		bt541->low_power = false;
+	}
 
 	error = regulator_bulk_disable(ARRAY_SIZE(bt541->supplies),
 				       bt541->supplies);
@@ -804,21 +905,100 @@ static int zinitix_stop(struct bt541_ts_data *bt541)
 	return 0;
 }
 
+/*
+ * Switch the ear detection of the ZT generation, and the low power mode in
+ * which the controller does nothing else. Ear detection uses the less
+ * sensitive mutual capacitance in low power mode, as Samsung does.
+ */
+static int zinitix_set_mode(struct bt541_ts_data *bt541, bool low_power)
+{
+	struct i2c_client *client = bt541->client;
+	u16 prox_mode = 0;
+	int error = 0;
+
+	if (bt541->prox_enabled)
+		prox_mode = low_power ? ZINITIX_OPTIONAL_EAR_DETECT_MUTUAL :
+					ZINITIX_OPTIONAL_EAR_DETECT;
+
+	if (prox_mode == bt541->prox_mode && low_power == bt541->low_power)
+		return 0;
+
+	/* A write between the two transfers of a read would break the read. */
+	disable_irq(client->irq);
+
+	if (bt541->low_power && !low_power)
+		error = zinitix_write_cmd(client, ZINITIX_WAKEUP_CMD);
+	if (!error)
+		error = zinitix_write_u16(client, ZINITIX_OPTIONAL_SETTING,
+					  prox_mode);
+	if (!error && low_power && !bt541->low_power)
+		error = zinitix_write_cmd(client, ZINITIX_SLEEP_CMD);
+	if (error) {
+		dev_err(&client->dev, "Failed to change the mode: %d\n", error);
+		goto out;
+	}
+
+	bt541->prox_mode = prox_mode;
+	if (low_power != bt541->low_power) {
+		bt541->low_power = low_power;
+		if (low_power) {
+			zinitix_release_all_fingers(bt541);
+			enable_irq_wake(client->irq);
+		} else {
+			disable_irq_wake(client->irq);
+		}
+	}
+
+out:
+	enable_irq(client->irq);
+	return error;
+}
+
+/*
+ * The controller is needed for touch input while the panel is on, and for the
+ * proximity detection at any time. Called with the mutex of the input device
+ * held.
+ */
+static int zinitix_update_power(struct bt541_ts_data *bt541)
+{
+	bool touch = bt541->opened && !bt541->panel_off;
+	int error;
+
+	if (!touch && !bt541->prox_enabled)
+		return zinitix_stop(bt541);
+
+	error = zinitix_start(bt541);
+	if (error || !bt541->chip->zt_events)
+		return error;
+
+	error = zinitix_set_mode(bt541, !touch);
+	if (!error)
+		return 0;
+
+	/* Start over with a controller that does not listen. */
+	zinitix_stop(bt541);
+	return zinitix_start(bt541) ?: zinitix_set_mode(bt541, !touch);
+}
+
 static int zinitix_input_open(struct input_dev *dev)
 {
 	struct bt541_ts_data *bt541 = input_get_drvdata(dev);
+	int error;
 
-	if (bt541->panel_off)
-		return 0;
+	bt541->opened = true;
+	error = zinitix_update_power(bt541);
+	if (error)
+		bt541->opened = false;
 
-	return zinitix_start(bt541);
+	return error;
 }
 
 static void zinitix_input_close(struct input_dev *dev)
 {
 	struct bt541_ts_data *bt541 = input_get_drvdata(dev);
 
-	zinitix_stop(bt541);
+	bt541->opened = false;
+	zinitix_update_power(bt541);
 }
 
 static int zinitix_init_input_dev(struct bt541_ts_data *bt541)
@@ -881,6 +1061,124 @@ static int zinitix_init_input_dev(struct bt541_ts_data *bt541)
 	return 0;
 }
 
+static const struct iio_event_spec zinitix_prox_event = {
+	.type = IIO_EV_TYPE_THRESH,
+	.dir = IIO_EV_DIR_EITHER,
+	.mask_separate = BIT(IIO_EV_INFO_ENABLE),
+};
+
+static const struct iio_chan_spec zinitix_prox_channel = {
+	.type = IIO_PROXIMITY,
+	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	.event_spec = &zinitix_prox_event,
+	.num_event_specs = 1,
+};
+
+static struct bt541_ts_data *zinitix_from_prox_dev(struct iio_dev *prox_dev)
+{
+	return *(struct bt541_ts_data **)iio_priv(prox_dev);
+}
+
+/* 1 for near, 0 for far. There is no value while the detection is off. */
+static int zinitix_prox_read_raw(struct iio_dev *prox_dev,
+				 const struct iio_chan_spec *chan,
+				 int *val, int *val2, long mask)
+{
+	struct bt541_ts_data *bt541 = zinitix_from_prox_dev(prox_dev);
+
+	if (mask != IIO_CHAN_INFO_RAW)
+		return -EINVAL;
+
+	guard(mutex)(&bt541->input_dev->mutex);
+	if (!bt541->prox_enabled)
+		return -ENODATA;
+
+	*val = bt541->prox_near;
+	return IIO_VAL_INT;
+}
+
+static int zinitix_prox_read_event_config(struct iio_dev *prox_dev,
+					  const struct iio_chan_spec *chan,
+					  enum iio_event_type type,
+					  enum iio_event_direction dir)
+{
+	return zinitix_from_prox_dev(prox_dev)->prox_enabled;
+}
+
+static int zinitix_set_prox_enabled(struct bt541_ts_data *bt541, bool enabled)
+{
+	int error;
+
+	guard(mutex)(&bt541->input_dev->mutex);
+	if (enabled == bt541->prox_enabled)
+		return 0;
+
+	bt541->prox_near = false;
+	bt541->prox_enabled = enabled;
+	error = zinitix_update_power(bt541);
+	if (error && enabled) {
+		bt541->prox_enabled = false;
+		zinitix_update_power(bt541);
+	}
+
+	return error;
+}
+
+static int zinitix_prox_write_event_config(struct iio_dev *prox_dev,
+					   const struct iio_chan_spec *chan,
+					   enum iio_event_type type,
+					   enum iio_event_direction dir,
+					   bool state)
+{
+	return zinitix_set_prox_enabled(zinitix_from_prox_dev(prox_dev), state);
+}
+
+static const struct iio_info zinitix_prox_info = {
+	.read_raw = zinitix_prox_read_raw,
+	.read_event_config = zinitix_prox_read_event_config,
+	.write_event_config = zinitix_prox_write_event_config,
+};
+
+static void zinitix_prox_disable(void *data)
+{
+	zinitix_set_prox_enabled(data, false);
+}
+
+/*
+ * Phones without a proximity sensor have the touch controller look for an ear
+ * instead. Samsung's firmware for the ZT generation supports that.
+ */
+static int zinitix_init_proximity(struct bt541_ts_data *bt541)
+{
+	struct device *dev = &bt541->client->dev;
+	struct iio_dev *prox_dev;
+	int error;
+
+	prox_dev = devm_iio_device_alloc(dev, sizeof(bt541));
+	if (!prox_dev)
+		return -ENOMEM;
+
+	*(struct bt541_ts_data **)iio_priv(prox_dev) = bt541;
+	bt541->prox_dev = prox_dev;
+
+	prox_dev->name = bt541->client->name;
+	prox_dev->info = &zinitix_prox_info;
+	prox_dev->channels = &zinitix_prox_channel;
+	prox_dev->num_channels = 1;
+	prox_dev->modes = INDIO_DIRECT_MODE;
+
+	error = devm_device_init_wakeup(dev);
+	if (error)
+		return error;
+
+	/* Runs after the IIO device is gone. */
+	error = devm_add_action(dev, zinitix_prox_disable, bt541);
+	if (error)
+		return error;
+
+	return devm_iio_device_register(dev, prox_dev);
+}
+
 static void zinitix_resume_work(struct work_struct *work)
 {
 	struct bt541_ts_data *bt541 =
@@ -888,8 +1186,7 @@ static void zinitix_resume_work(struct work_struct *work)
 
 	guard(mutex)(&bt541->input_dev->mutex);
 	bt541->panel_off = false;
-	if (input_device_enabled(bt541->input_dev))
-		zinitix_start(bt541);
+	zinitix_update_power(bt541);
 }
 
 static int zinitix_panel_prepared(struct drm_panel_follower *follower)
@@ -910,7 +1207,7 @@ static int zinitix_panel_unpreparing(struct drm_panel_follower *follower)
 
 	guard(mutex)(&bt541->input_dev->mutex);
 	bt541->panel_off = true;
-	zinitix_stop(bt541);
+	zinitix_update_power(bt541);
 
 	return 0;
 }
@@ -1019,6 +1316,16 @@ static int zinitix_ts_probe(struct i2c_client *client)
 		return -EINVAL;
 	}
 
+	if (bt541->chip->zt_events) {
+		error = zinitix_init_proximity(bt541);
+		if (error) {
+			dev_err(&client->dev,
+				"Failed to register the proximity sensor: %d\n",
+				error);
+			return error;
+		}
+	}
+
 	if (drm_is_panel_follower(&client->dev)) {
 		bt541->panel_follower.funcs = &zinitix_panel_follower_funcs;
 		error = drm_panel_add_follower(&client->dev,
@@ -1046,15 +1353,21 @@ static int zinitix_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct bt541_ts_data *bt541 = i2c_get_clientdata(client);
 
-	if (bt541->following_panel)
-		return 0;
-
-	cancel_work_sync(&bt541->resume_work);
+	if (!bt541->following_panel)
+		cancel_work_sync(&bt541->resume_work);
 
 	guard(mutex)(&bt541->input_dev->mutex);
 
-	if (input_device_enabled(bt541->input_dev))
-		zinitix_stop(bt541);
+	if (!bt541->following_panel) {
+		bt541->panel_off = true;
+		zinitix_update_power(bt541);
+	}
+
+	/* The interrupt can wake the system, but the bus is not up by then. */
+	if (bt541->low_power) {
+		disable_irq(client->irq);
+		bt541->irq_suspended = true;
+	}
 
 	return 0;
 }
@@ -1063,20 +1376,19 @@ static int zinitix_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct bt541_ts_data *bt541 = i2c_get_clientdata(client);
-	int error;
+
+	guard(mutex)(&bt541->input_dev->mutex);
+
+	if (bt541->irq_suspended) {
+		bt541->irq_suspended = false;
+		enable_irq(client->irq);
+	}
 
 	if (bt541->following_panel)
 		return 0;
 
-	guard(mutex)(&bt541->input_dev->mutex);
-
-	if (input_device_enabled(bt541->input_dev)) {
-		error = zinitix_start(bt541);
-		if (error)
-			return error;
-	}
-
-	return 0;
+	bt541->panel_off = false;
+	return zinitix_update_power(bt541);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(zinitix_pm_ops, zinitix_suspend, zinitix_resume);
