@@ -1943,6 +1943,42 @@ static void cfg80211_check_stuck_ecsa(struct cfg80211_registered_device *rdev,
 	known->pub.proberesp_ecsa_stuck = 1;
 }
 
+static bool cfg80211_csa_stuck(const struct cfg80211_bss_ies *old,
+			       const struct cfg80211_bss_ies *new, u64 *since)
+{
+	static const u8 eids[] = {
+		WLAN_EID_CHANNEL_SWITCH, WLAN_EID_EXT_CHANSWITCH_ANN,
+	};
+	const struct element *elem_old, *elem_new;
+	bool found = false;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(eids); i++) {
+		elem_old = cfg80211_find_elem(eids[i], old->data, old->len);
+		elem_new = cfg80211_find_elem(eids[i], new->data, new->len);
+
+		if (!elem_old && !elem_new)
+			continue;
+		if (!elem_old || !elem_new ||
+		    elem_old->datalen != elem_new->datalen ||
+		    memcmp(elem_old->data, elem_new->data, elem_new->datalen)) {
+			found = false;
+			break;
+		}
+		found = true;
+	}
+
+	if (!found) {
+		*since = 0;
+		return false;
+	}
+
+	if (!*since)
+		*since = old->tsf;
+
+	return new->tsf - *since >= USEC_PER_SEC;
+}
+
 static bool
 cfg80211_update_known_bss(struct cfg80211_registered_device *rdev,
 			  struct cfg80211_internal_bss *known,
@@ -1968,6 +2004,10 @@ cfg80211_update_known_bss(struct cfg80211_registered_device *rdev,
 				   new->pub.proberesp_ies);
 		if (old) {
 			cfg80211_check_stuck_ecsa(rdev, known, old);
+			known->pub.proberesp_csa_stuck =
+				cfg80211_csa_stuck(old,
+						   rcu_access_pointer(known->pub.proberesp_ies),
+						   &known->proberesp_csa_tsf);
 			kfree_rcu((struct cfg80211_bss_ies *)old, rcu_head);
 		}
 	}
@@ -2007,8 +2047,20 @@ cfg80211_update_known_bss(struct cfg80211_registered_device *rdev,
 						     rcu_access_pointer(new->pub.beacon_ies),
 						     old);
 
-			if (old)
+			if (old) {
+				known->pub.beacon_csa_stuck =
+					cfg80211_csa_stuck(old,
+							   rcu_access_pointer(new->pub.beacon_ies),
+							   &known->beacon_csa_tsf);
 				kfree_rcu((struct cfg80211_bss_ies *)old, rcu_head);
+			} else if (known->pub.proberesp_csa_stuck) {
+				old = rcu_access_pointer(known->pub.proberesp_ies);
+				known->beacon_csa_tsf = known->proberesp_csa_tsf;
+				known->pub.beacon_csa_stuck =
+					cfg80211_csa_stuck(old,
+							   rcu_access_pointer(new->pub.beacon_ies),
+							   &known->beacon_csa_tsf);
+			}
 		}
 	}
 
