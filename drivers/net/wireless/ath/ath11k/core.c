@@ -2717,6 +2717,8 @@ int ath11k_core_init(struct ath11k_base *ab)
 	dmi_id = dmi_first_match(ath11k_pm_quirk_table);
 	if (dmi_id)
 		ab->pm_policy = (kernel_ulong_t)dmi_id->driver_data;
+	else if (of_machine_is_compatible("samsung,r8q"))
+		ab->pm_policy = ATH11K_PM_WOW;
 	else
 		ab->pm_policy = ATH11K_PM_DEFAULT;
 
