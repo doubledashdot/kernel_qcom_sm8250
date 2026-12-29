@@ -497,30 +497,11 @@ static const struct acpi_gpio_mapping acpi_nxp_nci_gpios[] = {
 	{ }
 };
 
-static int nxp_nci_i2c_probe(struct i2c_client *client)
+static int nxp_nci_i2c_detect(struct nxp_nci_i2c_phy *phy)
 {
+	struct i2c_client *client = phy->i2c_dev;
 	struct device *dev = &client->dev;
-	struct nxp_nci_i2c_phy *phy;
-	unsigned long irqflags;
 	int r;
-
-	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C)) {
-		nfc_err(&client->dev, "Need I2C_FUNC_I2C\n");
-		return -ENODEV;
-	}
-
-	phy = devm_kzalloc_obj(&client->dev, struct nxp_nci_i2c_phy);
-	if (!phy)
-		return -ENOMEM;
-
-	phy->i2c_dev = client;
-	i2c_set_clientdata(client, phy);
-	skb_queue_head_init(&phy->rx_queue);
-	init_waitqueue_head(&phy->rx_wait);
-
-	r = devm_acpi_dev_add_driver_gpios(dev, acpi_nxp_nci_gpios);
-	if (r)
-		dev_dbg(dev, "Unable to add GPIO mapping table\n");
 
 	phy->gpiod_en = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
 	if (IS_ERR(phy->gpiod_en)) {
@@ -570,8 +551,51 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 	if (r < 0) {
 		dev_info(dev, "No NXP NCI controller at 0x%02x (%d)\n",
 			 client->addr, r);
+		/* Release the lines before the other driver may use them */
+		if (phy->gpiod_fw)
+			devm_gpiod_put(dev, phy->gpiod_fw);
+		devm_gpiod_put(dev, phy->gpiod_en);
 		return -ENODEV;
 	}
+
+	return 0;
+}
+
+static int nxp_nci_i2c_probe(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	struct nxp_nci_i2c_phy *phy;
+	unsigned long irqflags;
+	int r;
+
+	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C)) {
+		nfc_err(&client->dev, "Need I2C_FUNC_I2C\n");
+		return -ENODEV;
+	}
+
+	phy = devm_kzalloc_obj(&client->dev, struct nxp_nci_i2c_phy);
+	if (!phy)
+		return -ENOMEM;
+
+	phy->i2c_dev = client;
+	i2c_set_clientdata(client, phy);
+	skb_queue_head_init(&phy->rx_queue);
+	init_waitqueue_head(&phy->rx_wait);
+
+	r = devm_acpi_dev_add_driver_gpios(dev, acpi_nxp_nci_gpios);
+	if (r)
+		dev_dbg(dev, "Unable to add GPIO mapping table\n");
+
+	/*
+	 * Boards with a Samsung S3FWRN5 at 0x27 share the EN/FW/IRQ GPIOs with it.
+	 * Its driver looks for the controller in the same way, so do not let both
+	 * drive the lines at the same time.
+	 */
+	device_lock(&client->adapter->dev);
+	r = nxp_nci_i2c_detect(phy);
+	device_unlock(&client->adapter->dev);
+	if (r < 0)
+		return r;
 
 	r = nxp_nci_probe(phy, &client->dev, &i2c_phy_ops,
 			  NXP_NCI_I2C_MAX_PAYLOAD, &phy->ndev);

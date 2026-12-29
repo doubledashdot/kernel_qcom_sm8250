@@ -381,24 +381,10 @@ out:
 	return IRQ_HANDLED;
 }
 
-static int s3fwrn5_i2c_probe(struct i2c_client *client)
+static int s3fwrn5_i2c_detect(struct s3fwrn5_i2c_phy *phy)
 {
-	struct s3fwrn5_i2c_phy *phy;
+	struct i2c_client *client = phy->i2c_dev;
 	int ret;
-
-	phy = devm_kzalloc_obj(&client->dev, *phy);
-	if (!phy)
-		return -ENOMEM;
-
-	mutex_init(&phy->common.mutex);
-	INIT_DELAYED_WORK(&phy->raw_idle_work, s3fwrn5_i2c_raw_idle_work);
-	skb_queue_head_init(&phy->rx_queue);
-	init_waitqueue_head(&phy->rx_wait);
-	phy->common.mode = S3FWRN5_MODE_COLD;
-	phy->irq_skip = true;
-
-	phy->i2c_dev = client;
-	i2c_set_clientdata(client, phy);
 
 	phy->common.gpio_en = devm_gpiod_get(&client->dev, "en", GPIOD_OUT_HIGH);
 	if (IS_ERR(phy->common.gpio_en)) {
@@ -455,8 +441,44 @@ static int s3fwrn5_i2c_probe(struct i2c_client *client)
 	if (ret != 4) {
 		dev_info(&client->dev, "No S3FWRN5 controller at 0x%02x (%d)\n",
 			 client->addr, ret < 0 ? ret : -EIO);
+		/* Release the lines before the other driver may use them */
+		devm_gpiod_put(&client->dev, phy->common.gpio_fw_wake);
+		devm_gpiod_put(&client->dev, phy->common.gpio_en);
 		return -ENODEV;
 	}
+
+	return 0;
+}
+
+static int s3fwrn5_i2c_probe(struct i2c_client *client)
+{
+	struct s3fwrn5_i2c_phy *phy;
+	int ret;
+
+	phy = devm_kzalloc_obj(&client->dev, *phy);
+	if (!phy)
+		return -ENOMEM;
+
+	mutex_init(&phy->common.mutex);
+	INIT_DELAYED_WORK(&phy->raw_idle_work, s3fwrn5_i2c_raw_idle_work);
+	skb_queue_head_init(&phy->rx_queue);
+	init_waitqueue_head(&phy->rx_wait);
+	phy->common.mode = S3FWRN5_MODE_COLD;
+	phy->irq_skip = true;
+
+	phy->i2c_dev = client;
+	i2c_set_clientdata(client, phy);
+
+	/*
+	 * Boards with an NXP NCI chip at 0x2b share the NFC GPIOs with it. Its
+	 * driver looks for the controller in the same way, so do not let both
+	 * drive the lines at the same time.
+	 */
+	device_lock(&client->adapter->dev);
+	ret = s3fwrn5_i2c_detect(phy);
+	device_unlock(&client->adapter->dev);
+	if (ret < 0)
+		return ret;
 
 	ret = s3fwrn5_probe(&phy->common.ndev, phy, &phy->i2c_dev->dev,
 			    &i2c_phy_ops);
