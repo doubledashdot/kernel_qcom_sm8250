@@ -725,6 +725,31 @@ static int panel_r8q_set_hbm(struct s6e3fc3 *ctx, bool enable)
 	return ret < 0 ? ret : err;
 }
 
+/*
+ * The panel shows a fingerprint brightness change this many frames after the
+ * command. Waiting for them lets the caller send a matching picture next.
+ */
+static void panel_r8q_wait_hbm(struct s6e3fc3 *ctx, bool enable)
+{
+	unsigned int frames;
+
+	switch (ctx->variant) {
+	case R8Q_PANEL_EA8079B:
+		frames = 1;
+		break;
+	case R8Q_PANEL_EA8076A:
+		frames = enable ? 2 : 0;
+		break;
+	case R8Q_PANEL_S6E3FC3:
+	default:
+		frames = 0;
+		break;
+	}
+
+	if (frames)
+		fsleep(frames * USEC_PER_SEC / ctx->refresh_rate);
+}
+
 static int panel_r8q_restore_brightness(struct s6e3fc3 *ctx)
 {
 	int ret;
@@ -778,9 +803,12 @@ static ssize_t local_hbm_mode_store(struct device *dev, struct device_attribute 
 
 	guard(mutex)(&ctx->bl_lock);
 	if (!enable) {
+		if (!ctx->hbm)
+			return count;
 		ret = panel_r8q_restore_brightness(ctx);
 		if (ret < 0)
 			return ret;
+		panel_r8q_wait_hbm(ctx, false);
 		return count;
 	}
 
@@ -795,6 +823,7 @@ static ssize_t local_hbm_mode_store(struct device *dev, struct device_attribute 
 			panel_r8q_restore_brightness(ctx);
 			return ret;
 		}
+		panel_r8q_wait_hbm(ctx, true);
 	}
 
 	mod_delayed_work(system_wq, &ctx->hbm_timeout, msecs_to_jiffies(R8Q_HBM_TIMEOUT_MS));
