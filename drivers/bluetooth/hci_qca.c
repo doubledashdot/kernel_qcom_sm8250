@@ -919,11 +919,16 @@ static int qca_enqueue(struct hci_uart *hu, struct sk_buff *skb)
 
 	/* Don't go to sleep in middle of patch download or
 	 * Out-Of-Band(GPIOs control) sleep is selected.
-	 * Don't wake the device up when suspending.
 	 */
-	if (test_bit(QCA_IBS_DISABLED, &qca->flags) ||
-	    test_bit(QCA_SUSPENDING, &qca->flags)) {
+	if (test_bit(QCA_IBS_DISABLED, &qca->flags)) {
 		skb_queue_tail(&qca->txq, skb);
+		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+		return 0;
+	}
+
+	/* Don't wake the device up when suspending. */
+	if (test_bit(QCA_SUSPENDING, &qca->flags)) {
+		skb_queue_tail(&qca->tx_wait_q, skb);
 		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
 		return 0;
 	}
@@ -2688,6 +2693,38 @@ static void qca_serdev_shutdown(struct serdev_device *serdev)
 	}
 }
 
+static void __maybe_unused qca_resume_tx(struct hci_uart *hu)
+{
+	struct qca_data *qca = hu->priv;
+	unsigned long flags;
+	bool send = false;
+
+	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
+
+	clear_bit(QCA_SUSPENDING, &qca->flags);
+
+	if (!skb_queue_empty(&qca->tx_wait_q)) {
+		switch (qca->tx_ibs_state) {
+		case HCI_IBS_TX_ASLEEP:
+			qca->tx_ibs_state = HCI_IBS_TX_WAKING;
+			queue_work(qca->workqueue, &qca->ws_awake_device);
+			break;
+
+		case HCI_IBS_TX_AWAKE:
+			skb_queue_splice_tail_init(&qca->tx_wait_q, &qca->txq);
+			mod_timer(&qca->tx_idle_timer,
+				  jiffies + msecs_to_jiffies(qca->tx_idle_delay));
+			send = true;
+			break;
+		}
+	}
+
+	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+
+	if (send)
+		hci_uart_tx_wakeup(hu);
+}
+
 static int __maybe_unused qca_suspend(struct device *dev)
 {
 	struct serdev_device *serdev = to_serdev_device(dev);
@@ -2797,7 +2834,7 @@ static int __maybe_unused qca_suspend(struct device *dev)
 	return 0;
 
 error:
-	clear_bit(QCA_SUSPENDING, &qca->flags);
+	qca_resume_tx(hu);
 
 	return ret;
 }
@@ -2807,9 +2844,8 @@ static int __maybe_unused qca_resume(struct device *dev)
 	struct serdev_device *serdev = to_serdev_device(dev);
 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
 	struct hci_uart *hu = &qcadev->serdev_hu;
-	struct qca_data *qca = hu->priv;
 
-	clear_bit(QCA_SUSPENDING, &qca->flags);
+	qca_resume_tx(hu);
 
 	return 0;
 }
