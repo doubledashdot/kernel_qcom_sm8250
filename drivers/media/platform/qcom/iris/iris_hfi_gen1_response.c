@@ -518,6 +518,11 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 				break;
 		}
 	}
+	if (!found && inst->flush_responses_pending) {
+		dev_dbg(core->dev, "dropping FTB %u returned by a flush\n", output_tag);
+		return;
+	}
+
 	if (!found) {
 		dev_err_ratelimited(core->dev,
 				    "unmatched FTB: codec=%#x state=%u stream=%u tag=%u offset=%u len=%u flags=%#x flush=%u err=%#x\n",
