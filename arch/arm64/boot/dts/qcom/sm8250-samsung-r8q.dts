@@ -1171,6 +1171,11 @@
 };
 
 &framebuffer {
+	/*
+	 * The DPU keeps scanning out the boot buffer until msm takes over.
+	 * Gating its AXI clock under it stalls DDR for the whole system.
+	 */
+	clocks = <&gcc GCC_DISP_HF_AXI_CLK>;
 	memory-region = <&cont_splash_mem>;
 	/delete-property/ power-domains;
 };
