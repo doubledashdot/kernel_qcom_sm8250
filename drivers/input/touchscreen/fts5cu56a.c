@@ -13,6 +13,8 @@
 #include <drm/drm_panel.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/iio/events.h>
+#include <linux/iio/iio.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
@@ -20,6 +22,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pm.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
 
@@ -32,6 +35,13 @@
 #define FTS_CMD_CLEAR_ALL_EVENT	0x62
 #define FTS_CMD_SET_TOUCHTYPE	0x30
 #define FTS_TOUCHTYPE_DEFAULT	0x0061	/* TOUCH | PALM | WET */
+#define FTS_CMD_SET_OPMODE	0x31
+#define FTS_OPMODE_NORMAL	0
+#define FTS_OPMODE_LOWPOWER	1
+#define FTS_CMD_SET_EAR_DETECT	0x41
+#define FTS_EAR_DETECT_OFF	0
+#define FTS_EAR_DETECT_LOW	1	/* less sensitive */
+#define FTS_EAR_DETECT_HIGH	3
 
 #define FTS_EVENT_SIZE		16
 #define FTS_FIFO_MAX		31
@@ -46,6 +56,15 @@
 
 #define FTS_STYPE_INFO		2
 #define FTS_INFO_READY		0x00
+#define FTS_STYPE_VENDOR	7
+#define FTS_VENDOR_PROXIMITY	0x6a
+
+/* Proximity levels that mean nothing is near */
+#define FTS_PROXIMITY_NONE	0
+#define FTS_PROXIMITY_FAR	5
+
+/* Time for user space to take over a proximity event */
+#define FTS_PROXIMITY_WAKEUP_MS	500
 
 #define FTS_MAX_COORD		4095	/* downstream stm,max_coords */
 
@@ -58,7 +77,15 @@ struct fts5_data {
 	struct work_struct resume_work;
 	struct drm_panel_follower panel_follower;
 	bool following_panel;
+	bool panel_off;
 	bool powered;
+
+	struct iio_dev *prox_dev;
+	u8 prox_mode;
+	bool prox_enabled;
+	bool prox_near;
+	bool low_power;
+	bool irq_suspended;
 };
 
 static int fts5_write(struct fts5_data *ts, const u8 *buf, int len)
@@ -157,10 +184,42 @@ static void fts5_report_event(struct fts5_data *ts, const u8 *ev)
 	}
 }
 
+static bool fts5_is_proximity_event(const u8 *ev)
+{
+	return (ev[0] & 0x3) == FTS_EV_STATUS &&
+	       ((ev[0] >> 2) & 0xf) == FTS_STYPE_VENDOR &&
+	       ev[1] == FTS_VENDOR_PROXIMITY;
+}
+
+static void fts5_report_proximity(struct fts5_data *ts, u8 level, bool touched)
+{
+	bool near = level != FTS_PROXIMITY_NONE && level != FTS_PROXIMITY_FAR;
+	enum iio_event_direction dir;
+
+	dev_dbg(&ts->client->dev, "proximity level %u%s%s\n", level,
+		touched ? ", touched" : "", ts->low_power ? ", low power" : "");
+
+	if (!ts->prox_enabled)
+		return;
+
+	/* A finger that uses the screen is not an ear. */
+	if (near == ts->prox_near || (near && touched))
+		return;
+
+	ts->prox_near = near;
+	dir = near ? IIO_EV_DIR_RISING : IIO_EV_DIR_FALLING;
+	pm_wakeup_event(&ts->client->dev, FTS_PROXIMITY_WAKEUP_MS);
+	iio_push_event(ts->prox_dev,
+		       IIO_UNMOD_EVENT_CODE(IIO_PROXIMITY, 0,
+					    IIO_EV_TYPE_THRESH, dir),
+		       iio_get_time_ns(ts->prox_dev));
+}
+
 static irqreturn_t fts5_irq_handler(int irq, void *dev_id)
 {
 	struct fts5_data *ts = dev_id;
 	u8 data[FTS_FIFO_MAX * FTS_EVENT_SIZE];
+	bool contacts = false;
 	int left, i;
 
 	if (fts5_read(ts, FTS_READ_ONE_EVENT, data, FTS_EVENT_SIZE))
@@ -174,11 +233,23 @@ static irqreturn_t fts5_irq_handler(int irq, void *dev_id)
 		      left * FTS_EVENT_SIZE))
 		left = 0;
 
-	for (i = 0; i <= left; i++)
-		fts5_report_event(ts, data + i * FTS_EVENT_SIZE);
+	for (i = 0; i <= left; i++) {
+		const u8 *ev = data + i * FTS_EVENT_SIZE;
 
-	input_mt_sync_frame(ts->input);
-	input_sync(ts->input);
+		if (fts5_is_proximity_event(ev)) {
+			fts5_report_proximity(ts, ev[2], contacts ||
+					      test_bit(BTN_TOUCH, ts->input->key));
+		} else if (!ts->low_power) {
+			contacts |= (ev[0] & 0x3) == FTS_EV_COORDINATE;
+			fts5_report_event(ts, ev);
+		}
+	}
+
+	/* This releases the fingers that had no event. */
+	if (contacts) {
+		input_mt_sync_frame(ts->input);
+		input_sync(ts->input);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -252,6 +323,10 @@ static void fts5_power_down(struct fts5_data *ts)
 	fts5_write(ts, int_off, sizeof(int_off));
 
 	fts5_release_all_fingers(ts);
+	if (ts->low_power) {
+		disable_irq_wake(ts->client->irq);
+		ts->low_power = false;
+	}
 
 	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
 	ts->powered = false;
@@ -279,17 +354,98 @@ static int fts5_power_up(struct fts5_data *ts)
 	}
 
 	ts->powered = true;
+	ts->prox_mode = FTS_EAR_DETECT_OFF;
 	enable_irq(ts->client->irq);
 	return 0;
+}
+
+/*
+ * Switch the ear detection, and the low power mode in which the controller
+ * does nothing else. Ear detection is less sensitive in low power mode, as
+ * Samsung does.
+ */
+static int fts5_set_mode(struct fts5_data *ts, bool low_power)
+{
+	u8 opmode[] = { FTS_CMD_SET_OPMODE,
+		low_power ? FTS_OPMODE_LOWPOWER : FTS_OPMODE_NORMAL };
+	u8 ear_detect[] = { FTS_CMD_SET_EAR_DETECT, FTS_EAR_DETECT_OFF };
+	int ret = 0;
+
+	if (ts->prox_enabled)
+		ear_detect[1] = low_power ? FTS_EAR_DETECT_LOW :
+					    FTS_EAR_DETECT_HIGH;
+
+	if (ear_detect[1] == ts->prox_mode && low_power == ts->low_power)
+		return 0;
+
+	disable_irq(ts->client->irq);
+
+	if (low_power != ts->low_power) {
+		ret = fts5_write(ts, opmode, sizeof(opmode));
+		msleep(20);
+	}
+	if (!ret && ear_detect[1] != ts->prox_mode)
+		ret = fts5_write(ts, ear_detect, sizeof(ear_detect));
+	if (ret) {
+		dev_err(&ts->client->dev, "failed to change the mode: %d\n",
+			ret);
+		goto out;
+	}
+
+	ts->prox_mode = ear_detect[1];
+	if (low_power != ts->low_power) {
+		ts->low_power = low_power;
+		if (low_power) {
+			fts5_release_all_fingers(ts);
+			enable_irq_wake(ts->client->irq);
+		} else {
+			disable_irq_wake(ts->client->irq);
+		}
+	}
+
+out:
+	enable_irq(ts->client->irq);
+	return ret;
+}
+
+/*
+ * The controller is needed for touch input while the panel is on, and for the
+ * proximity detection at any time. Called with pm_lock held.
+ */
+static int fts5_update_power(struct fts5_data *ts)
+{
+	int ret;
+
+	if (ts->panel_off && !ts->prox_enabled) {
+		fts5_power_down(ts);
+		return 0;
+	}
+
+	ret = fts5_power_up(ts);
+	if (ret)
+		return ret;
+
+	ret = fts5_set_mode(ts, ts->panel_off);
+	if (!ret)
+		return 0;
+
+	/* Start over with a controller that does not listen. */
+	fts5_power_down(ts);
+	return fts5_power_up(ts) ?: fts5_set_mode(ts, ts->panel_off);
+}
+
+static int fts5_set_panel_off(struct fts5_data *ts, bool panel_off)
+{
+	guard(mutex)(&ts->pm_lock);
+	ts->panel_off = panel_off;
+	return fts5_update_power(ts);
 }
 
 static void fts5_resume_work(struct work_struct *work)
 {
 	struct fts5_data *ts = container_of(work, struct fts5_data, resume_work);
 
-	mutex_lock(&ts->pm_lock);
-	fts5_power_up(ts);
-	mutex_unlock(&ts->pm_lock);
+	fts5_set_panel_off(ts, false);
 }
 
 static int fts5_panel_prepared(struct drm_panel_follower *follower)
@@ -307,10 +463,7 @@ static int fts5_panel_unpreparing(struct drm_panel_follower *follower)
 					    panel_follower);
 
 	cancel_work_sync(&ts->resume_work);
-
-	mutex_lock(&ts->pm_lock);
-	fts5_power_down(ts);
-	mutex_unlock(&ts->pm_lock);
+	fts5_set_panel_off(ts, true);
 
 	return 0;
 }
@@ -324,14 +477,17 @@ static int fts5_suspend(struct device *dev)
 {
 	struct fts5_data *ts = dev_get_drvdata(dev);
 
-	if (ts->following_panel)
-		return 0;
+	if (!ts->following_panel) {
+		cancel_work_sync(&ts->resume_work);
+		fts5_set_panel_off(ts, true);
+	}
 
-	cancel_work_sync(&ts->resume_work);
-
-	mutex_lock(&ts->pm_lock);
-	fts5_power_down(ts);
-	mutex_unlock(&ts->pm_lock);
+	/* The interrupt can wake the system, but the bus is not up by then. */
+	guard(mutex)(&ts->pm_lock);
+	if (ts->low_power) {
+		disable_irq(ts->client->irq);
+		ts->irq_suspended = true;
+	}
 
 	return 0;
 }
@@ -339,19 +495,152 @@ static int fts5_suspend(struct device *dev)
 static int fts5_resume(struct device *dev)
 {
 	struct fts5_data *ts = dev_get_drvdata(dev);
-	int ret;
+
+	scoped_guard(mutex, &ts->pm_lock) {
+		if (ts->irq_suspended) {
+			ts->irq_suspended = false;
+			enable_irq(ts->client->irq);
+		}
+	}
 
 	if (ts->following_panel)
 		return 0;
 
-	mutex_lock(&ts->pm_lock);
-	ret = fts5_power_up(ts);
-	mutex_unlock(&ts->pm_lock);
+	return fts5_set_panel_off(ts, false);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(fts5_pm_ops, fts5_suspend, fts5_resume);
+
+static const struct iio_event_spec fts5_prox_event = {
+	.type = IIO_EV_TYPE_THRESH,
+	.dir = IIO_EV_DIR_EITHER,
+	.mask_separate = BIT(IIO_EV_INFO_ENABLE),
+};
+
+static const struct iio_chan_spec fts5_prox_channel = {
+	.type = IIO_PROXIMITY,
+	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	.event_spec = &fts5_prox_event,
+	.num_event_specs = 1,
+};
+
+static struct fts5_data *fts5_from_prox_dev(struct iio_dev *prox_dev)
+{
+	return *(struct fts5_data **)iio_priv(prox_dev);
+}
+
+/* 1 for near, 0 for far. There is no value while the detection is off. */
+static int fts5_prox_read_raw(struct iio_dev *prox_dev,
+			      const struct iio_chan_spec *chan,
+			      int *val, int *val2, long mask)
+{
+	struct fts5_data *ts = fts5_from_prox_dev(prox_dev);
+
+	if (mask != IIO_CHAN_INFO_RAW)
+		return -EINVAL;
+
+	guard(mutex)(&ts->pm_lock);
+	if (!ts->prox_enabled)
+		return -ENODATA;
+
+	*val = ts->prox_near;
+	return IIO_VAL_INT;
+}
+
+static int fts5_prox_read_event_config(struct iio_dev *prox_dev,
+				       const struct iio_chan_spec *chan,
+				       enum iio_event_type type,
+				       enum iio_event_direction dir)
+{
+	return fts5_from_prox_dev(prox_dev)->prox_enabled;
+}
+
+static int fts5_set_prox_enabled(struct fts5_data *ts, bool enabled)
+{
+	int ret;
+
+	guard(mutex)(&ts->pm_lock);
+	if (enabled == ts->prox_enabled)
+		return 0;
+
+	ts->prox_near = false;
+	ts->prox_enabled = enabled;
+	ret = fts5_update_power(ts);
+	if (ret && enabled) {
+		ts->prox_enabled = false;
+		fts5_update_power(ts);
+	}
 
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(fts5_pm_ops, fts5_suspend, fts5_resume);
+static int fts5_prox_write_event_config(struct iio_dev *prox_dev,
+					const struct iio_chan_spec *chan,
+					enum iio_event_type type,
+					enum iio_event_direction dir,
+					bool state)
+{
+	return fts5_set_prox_enabled(fts5_from_prox_dev(prox_dev), state);
+}
+
+static const struct iio_info fts5_prox_info = {
+	.read_raw = fts5_prox_read_raw,
+	.read_event_config = fts5_prox_read_event_config,
+	.write_event_config = fts5_prox_write_event_config,
+};
+
+static void fts5_prox_disable(void *data)
+{
+	fts5_set_prox_enabled(data, false);
+}
+
+/*
+ * The phone has no proximity sensor. The touch controller looks for an ear
+ * instead.
+ */
+static int fts5_init_proximity(struct fts5_data *ts)
+{
+	struct device *dev = &ts->client->dev;
+	struct iio_dev *prox_dev;
+	int ret;
+
+	prox_dev = devm_iio_device_alloc(dev, sizeof(ts));
+	if (!prox_dev)
+		return -ENOMEM;
+
+	*(struct fts5_data **)iio_priv(prox_dev) = ts;
+	ts->prox_dev = prox_dev;
+
+	prox_dev->name = "fts5cu56a";
+	prox_dev->info = &fts5_prox_info;
+	prox_dev->channels = &fts5_prox_channel;
+	prox_dev->num_channels = 1;
+	prox_dev->modes = INDIO_DIRECT_MODE;
+
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+
+	/* Runs after the IIO device is gone. */
+	ret = devm_add_action(dev, fts5_prox_disable, ts);
+	if (ret)
+		return ret;
+
+	return devm_iio_device_register(dev, prox_dev);
+}
+
+/* devres turns the proximity detection off, after the IIO device is gone. */
+static void fts5_shutdown(struct fts5_data *ts)
+{
+	if (ts->following_panel)
+		drm_panel_remove_follower(&ts->panel_follower);
+
+	cancel_work_sync(&ts->resume_work);
+
+	guard(mutex)(&ts->pm_lock);
+	ts->panel_off = true;
+	fts5_power_down(ts);
+}
 
 static int fts5_probe(struct i2c_client *client)
 {
@@ -434,6 +723,13 @@ static int fts5_probe(struct i2c_client *client)
 		ts->following_panel = true;
 	}
 
+	ret = fts5_init_proximity(ts);
+	if (ret) {
+		fts5_shutdown(ts);
+		return dev_err_probe(&client->dev, ret,
+				     "failed to register the proximity sensor\n");
+	}
+
 	return 0;
 
 err_disable:
@@ -443,16 +739,7 @@ err_disable:
 
 static void fts5_remove(struct i2c_client *client)
 {
-	struct fts5_data *ts = i2c_get_clientdata(client);
-
-	if (ts->following_panel)
-		drm_panel_remove_follower(&ts->panel_follower);
-
-	cancel_work_sync(&ts->resume_work);
-
-	mutex_lock(&ts->pm_lock);
-	fts5_power_down(ts);
-	mutex_unlock(&ts->pm_lock);
+	fts5_shutdown(i2c_get_clientdata(client));
 }
 
 static const struct of_device_id fts5_of_match[] = {
