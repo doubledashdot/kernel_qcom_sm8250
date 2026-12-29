@@ -218,6 +218,9 @@ struct cfg80211_internal_bss {
 
 	enum bss_source_type bss_source;
 
+	u64 beacon_csa_tsf;
+	u64 proberesp_csa_tsf;
+
 	/* must be last because of priv member */
 	struct cfg80211_bss pub;
 };

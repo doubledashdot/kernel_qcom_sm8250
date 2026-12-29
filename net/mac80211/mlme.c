@@ -3274,6 +3274,10 @@ ieee80211_sta_process_chanswitch(struct ieee80211_link_data *link,
 			ch_switch.chandef = csa_ie.chanreq.oper;
 			ch_switch.count = csa_ie.count;
 			ch_switch.delay = csa_ie.max_switch_time;
+
+			if (source == IEEE80211_CSA_SOURCE_BEACON &&
+			    cbss->beacon_csa_stuck)
+				res = 1;
 		}
 
 		link->u.mgd.csa.tpe = csa_elems->csa_tpe;
@@ -9896,12 +9900,12 @@ static bool ieee80211_mgd_csa_present(struct ieee80211_sub_if_data *sdata,
 
 	if (csa && csa->count == 0)
 		csa = NULL;
-	if (csa && !csa->mode && csa->new_ch_num == cur_channel)
+	if (csa && csa->new_ch_num == cur_channel)
 		csa = NULL;
 
 	if (ecsa && ecsa->count == 0)
 		ecsa = NULL;
-	if (ecsa && !ecsa->mode && ecsa->new_ch_num == cur_channel)
+	if (ecsa && ecsa->new_ch_num == cur_channel)
 		ecsa = NULL;
 
 	if (ignore_ecsa && ecsa) {
@@ -9922,14 +9926,16 @@ static bool ieee80211_mgd_csa_in_process(struct ieee80211_sub_if_data *sdata,
 	cur_channel = ieee80211_frequency_to_channel(bss->channel->center_freq);
 
 	rcu_read_lock();
-	if (ieee80211_mgd_csa_present(sdata,
+	if (!bss->beacon_csa_stuck &&
+	    ieee80211_mgd_csa_present(sdata,
 				      rcu_dereference(bss->beacon_ies),
 				      cur_channel, false)) {
 		ret = true;
 		goto out;
 	}
 
-	if (ieee80211_mgd_csa_present(sdata,
+	if (!bss->proberesp_csa_stuck &&
+	    ieee80211_mgd_csa_present(sdata,
 				      rcu_dereference(bss->proberesp_ies),
 				      cur_channel, bss->proberesp_ecsa_stuck)) {
 		ret = true;

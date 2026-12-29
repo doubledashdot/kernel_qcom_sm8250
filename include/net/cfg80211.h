@@ -3235,6 +3235,10 @@ struct cfg80211_bss_ies {
  * @proberesp_ies: the information elements from the last Probe Response frame
  * @proberesp_ecsa_stuck: ECSA element is stuck in the Probe Response frame,
  *	cannot rely on it having valid data
+ * @beacon_csa_stuck: the channel switch announced in the Beacon frame never
+ *	progresses, cannot rely on it
+ * @proberesp_csa_stuck: the channel switch announced in the Probe Response
+ *	frame never progresses, cannot rely on it
  * @hidden_beacon_bss: in case this BSS struct represents a probe response from
  *	a BSS that hides the SSID in its beacon, this points to the BSS struct
  *	that holds the beacon data. @beacon_ies is still valid, of course, and
@@ -3279,6 +3283,8 @@ struct cfg80211_bss {
 	s8 chain_signal[IEEE80211_MAX_CHAINS];
 
 	u8 proberesp_ecsa_stuck:1;
+	u8 beacon_csa_stuck:1;
+	u8 proberesp_csa_stuck:1;
 
 	u8 bssid_index;
 	u8 max_bssid_indicator;
