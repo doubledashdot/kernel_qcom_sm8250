@@ -1243,6 +1243,7 @@ config TOUCHSCREEN_ST1232
 config TOUCHSCREEN_FTS5CU56A
 	tristate "STM FTS5CU56A (Samsung TSP) touchscreen"
 	depends on I2C
+	depends on IIO
 	help
 	  Minimal driver for the STM FTS5CU56A touch controller with Samsung
 	  TSP firmware (Galaxy S20 FE / r8q).
