@@ -75,6 +75,14 @@ struct ddr_stats_entry {
 struct stats_data {
 	bool appended_stats_avail;
 	void __iomem *base;
+	char name[sizeof(u32) + 1];
+};
+
+struct qcom_stats_drvdata {
+	struct dentry *debugfs_root;
+	const struct stats_config *config;
+	struct stats_data *soc_records;
+	size_t num_records;
 };
 
 struct sleep_stats {
@@ -273,6 +281,7 @@ static void qcom_create_soc_sleep_stat_files(struct dentry *root, void __iomem *
 			type = type >> 8;
 		}
 		strim(stat_type);
+		strscpy(d[i].name, stat_type, sizeof(d[i].name));
 		debugfs_create_file(stat_type, 0400, root, &d[i],
 				    &qcom_soc_sleep_stats_fops);
 
@@ -295,11 +304,82 @@ static void qcom_create_subsystem_stat_files(struct dentry *root,
 				    &qcom_subsystem_sleep_stats_fops);
 }
 
+static ssize_t system_sleep_stats_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct qcom_stats_drvdata *drv = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	size_t i;
+
+	if (!drv || !drv->soc_records)
+		return 0;
+
+	for (i = 0; i < drv->num_records; i++) {
+		struct sleep_stats stat;
+		u64 accumulated;
+
+		memcpy_fromio(&stat, drv->soc_records[i].base, sizeof(stat));
+		accumulated = stat.accumulated;
+		if (stat.last_entered_at > stat.last_exited_at)
+			accumulated += arch_timer_read_counter() - stat.last_entered_at;
+
+		len += sysfs_emit_at(buf, len,
+				     "%s count=%u last_entered=%llu last_exited=%llu accumulated=%llu\n",
+				     drv->soc_records[i].name, stat.count,
+				     stat.last_entered_at, stat.last_exited_at,
+				     accumulated);
+	}
+
+	return len;
+}
+static DEVICE_ATTR_RO(system_sleep_stats);
+
+static ssize_t subsystem_sleep_stats_show(struct device *dev,
+					  struct device_attribute *attr, char *buf)
+{
+	struct qcom_stats_drvdata *drv = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	size_t i;
+
+	if (!drv || !drv->config || !drv->config->subsystem_stats_in_smem)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(subsystems); i++) {
+		struct sleep_stats *stat;
+		u64 accumulated;
+
+		stat = qcom_smem_get(subsystems[i].pid, subsystems[i].smem_item, NULL);
+		if (IS_ERR(stat))
+			continue;
+
+		accumulated = stat->accumulated;
+		if (stat->last_entered_at > stat->last_exited_at)
+			accumulated += arch_timer_read_counter() - stat->last_entered_at;
+
+		len += sysfs_emit_at(buf, len,
+				     "%s count=%u last_entered=%llu last_exited=%llu accumulated=%llu\n",
+				     subsystems[i].name, stat->count,
+				     stat->last_entered_at, stat->last_exited_at,
+				     accumulated);
+	}
+
+	return len;
+}
+static DEVICE_ATTR_RO(subsystem_sleep_stats);
+
+static struct attribute *qcom_stats_attrs[] = {
+	&dev_attr_system_sleep_stats.attr,
+	&dev_attr_subsystem_sleep_stats.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(qcom_stats);
+
 static int qcom_stats_probe(struct platform_device *pdev)
 {
 	void __iomem *reg;
 	struct dentry *root;
 	const struct stats_config *config;
+	struct qcom_stats_drvdata *drv;
 	struct stats_data *d;
 	int i;
 
@@ -309,6 +389,10 @@ static int qcom_stats_probe(struct platform_device *pdev)
 
 	reg = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
 	if (IS_ERR(reg))
+		return -ENOMEM;
+
+	drv = devm_kzalloc_obj(&pdev->dev, *drv);
+	if (!drv)
 		return -ENOMEM;
 
 	d = devm_kzalloc_objs(&pdev->dev, *d, config->num_records);
@@ -339,7 +423,11 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	qcom_create_soc_sleep_stat_files(root, reg, d, config);
 	qcom_create_ddr_stat_files(root, reg, config);
 
-	platform_set_drvdata(pdev, root);
+	drv->debugfs_root = root;
+	drv->config = config;
+	drv->soc_records = d;
+	drv->num_records = config->num_records;
+	platform_set_drvdata(pdev, drv);
 
 	device_set_pm_not_required(&pdev->dev);
 
@@ -348,9 +436,10 @@ static int qcom_stats_probe(struct platform_device *pdev)
 
 static void qcom_stats_remove(struct platform_device *pdev)
 {
-	struct dentry *root = platform_get_drvdata(pdev);
+	struct qcom_stats_drvdata *drv = platform_get_drvdata(pdev);
 
-	debugfs_remove_recursive(root);
+	if (drv)
+		debugfs_remove_recursive(drv->debugfs_root);
 }
 
 static const struct stats_config rpm_data = {
@@ -414,6 +503,7 @@ static struct platform_driver qcom_stats = {
 	.driver = {
 		.name = "qcom_stats",
 		.of_match_table = qcom_stats_table,
+		.dev_groups = qcom_stats_groups,
 	},
 };
 
