@@ -1400,6 +1400,7 @@ config TOUCHSCREEN_IQS7211
 config TOUCHSCREEN_ZINITIX
 	tristate "Zinitix touchscreen support"
 	depends on I2C
+	depends on IIO
 	help
 	  Say Y here if you have a touchscreen using Zinitix bt541,
 	  zt7650, or something similar enough.
