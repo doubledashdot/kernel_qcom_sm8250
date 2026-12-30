@@ -5,6 +5,7 @@
 
 #include <linux/mhi.h>
 #include <linux/module.h>
+#include <linux/pci.h>
 #include <linux/skbuff.h>
 #include <net/sock.h>
 
@@ -16,6 +17,21 @@ struct qrtr_mhi_dev {
 	struct device *dev;
 	bool channels_retained;
 };
+
+#define PCI_DEVICE_ID_QCOM_SDX55	0x0306
+
+/*
+ * The SDX55 greets the host on its own. If it handles our HELLO before it has
+ * sent its own, it stops announcing its services to us.
+ */
+static bool qcom_mhi_qrtr_remote_hello_first(struct mhi_device *mhi_dev)
+{
+	struct device *cntrl_dev = mhi_dev->mhi_cntrl->cntrl_dev;
+
+	return dev_is_pci(cntrl_dev) &&
+	       to_pci_dev(cntrl_dev)->vendor == PCI_VENDOR_ID_QCOM &&
+	       to_pci_dev(cntrl_dev)->device == PCI_DEVICE_ID_QCOM_SDX55;
+}
 
 /* From MHI to QRTR */
 static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
@@ -121,6 +137,7 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 	qdev->dev = &mhi_dev->dev;
 	qdev->ep.xmit = qcom_mhi_qrtr_send;
 	qdev->ep.net_id = 1;
+	qdev->ep.remote_hello_first = qcom_mhi_qrtr_remote_hello_first(mhi_dev);
 
 	dev_set_drvdata(&mhi_dev->dev, qdev);
 

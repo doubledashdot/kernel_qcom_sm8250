@@ -21,6 +21,8 @@ struct qrtr_endpoint {
 	int (*xmit)(struct qrtr_endpoint *ep, struct sk_buff *skb);
 	/* Forwarding happens between endpoints with different net ids. */
 	unsigned int net_id;
+	/* The remote sends its HELLO on its own and has to be first. */
+	bool remote_hello_first;
 	/* private: not for endpoint use */
 	struct qrtr_node *node;
 };
