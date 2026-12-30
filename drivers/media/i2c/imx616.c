@@ -31,6 +31,10 @@
 #define IMX616_REG_CHIP_ID		CCI_REG16(0x0016)
 #define IMX616_CHIP_ID			0x0616
 
+/* Tries to detect the sensor, and the first pause between them (it doubles) */
+#define IMX616_DETECT_TRIES		5
+#define IMX616_DETECT_PAUSE_MS		100
+
 #define IMX616_REG_MODE_SELECT		CCI_REG8(0x0100)
 #define IMX616_MODE_STANDBY		0x00
 #define IMX616_MODE_STREAMING		0x01
@@ -2038,6 +2042,38 @@ static int imx616_power_off(struct device *dev)
 	return 0;
 }
 
+/*
+ * The sensor sometimes does not answer its first power up of a boot, and the
+ * bus times out. It answers after another power cycle, so try a few of them.
+ * The pauses add up to more than the time another camera may keep the shared
+ * I/O supply on, so that the last tries start with this sensor fully off.
+ *
+ * Leaves the sensor powered on success and off on failure.
+ */
+static int imx616_detect(struct imx616 *imx616)
+{
+	unsigned int try;
+	int ret;
+
+	for (try = 1; ; try++) {
+		ret = imx616_power_on(imx616->dev);
+		if (ret)
+			return ret;
+
+		ret = imx616_identify_module(imx616);
+		if (!ret)
+			return 0;
+
+		imx616_power_off(imx616->dev);
+		if (try == IMX616_DETECT_TRIES)
+			return ret;
+
+		dev_warn(imx616->dev, "no answer on try %u: %d, power cycling\n",
+			 try, ret);
+		msleep(IMX616_DETECT_PAUSE_MS << (try - 1));
+	}
+}
+
 static const struct dev_pm_ops imx616_pm_ops = {
 	SET_RUNTIME_PM_OPS(imx616_power_off, imx616_power_on, NULL)
 };
@@ -2091,15 +2127,9 @@ static int imx616_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	ret = imx616_power_on(imx616->dev);
+	ret = imx616_detect(imx616);
 	if (ret)
-		return dev_err_probe(imx616->dev, ret, "failed to power on\n");
-
-	ret = imx616_identify_module(imx616);
-	if (ret) {
-		dev_err(imx616->dev, "failed to find sensor: %d\n", ret);
-		goto err_power_off;
-	}
+		return dev_err_probe(imx616->dev, ret, "failed to find sensor\n");
 
 	imx616->cur_mode = &imx616_supported_modes[0];
 	ret = imx616_init_controls(imx616);
