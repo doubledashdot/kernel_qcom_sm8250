@@ -144,16 +144,35 @@ static void max77705_charger_disable(void *data)
 		dev_err(chg->dev, "unable to disable the charger: %d\n", rv);
 }
 
-static int max77705_get_online(struct regmap *regmap, int *val)
+/* VBUS is a valid input as well while this device supplies it. */
+static bool max77705_is_source(struct max77705_charger_data *chg)
+{
+	return chg->otg_enabled || chg->usbc_source;
+}
+
+/*
+ * What is left of VBUS after turning it off is not a charger. If it stays,
+ * there is one, so a timeout is fine.
+ */
+static void max77705_wait_vbus_off(struct max77705_charger_data *chg)
+{
+	unsigned int status;
+
+	regmap_read_poll_timeout(chg->regmap, MAX77705_CHG_REG_INT_OK, status,
+				 !(status & MAX77705_CHGIN_OK),
+				 VBUS_OFF_POLL_US, VBUS_OFF_TIMEOUT_US);
+}
+
+static int max77705_get_online(struct max77705_charger_data *chg, int *val)
 {
 	unsigned int data;
 	int ret;
 
-	ret = regmap_read(regmap, MAX77705_CHG_REG_INT_OK, &data);
+	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_INT_OK, &data);
 	if (ret < 0)
 		return ret;
 
-	*val = !!(data & MAX77705_CHGIN_OK);
+	*val = (data & MAX77705_CHGIN_OK) && !max77705_is_source(chg);
 
 	return 0;
 }
@@ -239,9 +258,13 @@ static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 	struct regmap *regmap = chg->regmap;
 	unsigned int reg_data, chg_en, inputs, mode = MAX77705_CHG_MASK;
 
-	if (!max77705_get_inputs(chg, &inputs) && !inputs) {
-		*val = POWER_SUPPLY_STATUS_DISCHARGING;
-		return 0;
+	if (!max77705_get_inputs(chg, &inputs)) {
+		if (max77705_is_source(chg))
+			inputs &= ~MAX77705_CHGIN_OK;
+		if (!inputs) {
+			*val = POWER_SUPPLY_STATUS_DISCHARGING;
+			return 0;
+		}
 	}
 
 	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
@@ -360,7 +383,7 @@ static int max77705_get_health(struct max77705_charger_data *chg, int *val)
 	struct regmap *regmap = chg->regmap;
 	int ret, is_online = 0;
 
-	ret = max77705_get_online(regmap, &is_online);
+	ret = max77705_get_online(chg, &is_online);
 	if (ret)
 		return ret;
 	if (is_online) {
@@ -435,14 +458,13 @@ static int max77705_chg_get_property(struct power_supply *psy,
 					union power_supply_propval *val)
 {
 	struct max77705_charger_data *chg = power_supply_get_drvdata(psy);
-	struct regmap *regmap = chg->regmap;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		return max77705_get_online(regmap, &val->intval);
+		return max77705_get_online(chg, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE: {
 		int is_online;
-		int ret = max77705_get_online(regmap, &is_online);
+		int ret = max77705_get_online(chg, &is_online);
 
 		if (ret)
 			return ret;
@@ -492,6 +514,13 @@ static int max77705_set_property(struct power_supply *psy,
 	int err = 0;
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		/* For the Type-C driver: 0 while the port supplies VBUS */
+		if (val->intval)
+			max77705_wait_vbus_off(chg);
+		chg->usbc_source = !val->intval;
+		power_supply_changed(psy);
+		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		err = max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
 					   MAX77705_CURRENT_CHGIN_MIN,
@@ -737,11 +766,14 @@ static int max77705_otg_vbus_enable(struct regulator_dev *rdev)
 	}
 	if (!ret)
 		ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 0);
-	if (!ret)
+	if (!ret) {
+		/* Has to be set before there is a voltage at CHGIN */
+		chg->otg_enabled = true;
 		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
 					 MAX77705_OTG_CTRL | MAX77705_BUCK_MASK);
-	if (!ret)
-		chg->otg_enabled = true;
+		if (ret)
+			chg->otg_enabled = false;
+	}
 	uno_lost = uno_lost && !chg->uno_enabled;
 	mutex_unlock(&chg->mode_lock);
 
@@ -766,8 +798,10 @@ static int max77705_otg_vbus_disable(struct regulator_dev *rdev)
 					 MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
 	if (!ret)
 		ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 1);
-	if (!ret)
+	if (!ret) {
+		max77705_wait_vbus_off(chg);
 		chg->otg_enabled = false;
+	}
 	mutex_unlock(&chg->mode_lock);
 	power_supply_changed(chg->psy_chg);
 

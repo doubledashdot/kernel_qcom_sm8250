@@ -131,6 +131,8 @@
 #define MAX77705_WCIN_LIM_800		31
 #define MAX77705_WCIN_LIM_STEP		2
 #define WCIN_WORK_DELAY_MS		500
+#define VBUS_OFF_POLL_US		10000
+#define VBUS_OFF_TIMEOUT_US		300000
 
 #define MAX77705_UNO_MIN_UV		5000000
 #define MAX77705_UNO_STEP_UV		100000
@@ -204,6 +206,7 @@ struct max77705_charger_data {
 	struct power_supply	*psy_chg;
 	struct mutex		mode_lock;
 	bool			otg_enabled;
+	bool			usbc_source;	/* The Type-C firmware supplies VBUS */
 	struct regulator_dev	*uno_rdev;
 	bool			uno_enabled;
 };
