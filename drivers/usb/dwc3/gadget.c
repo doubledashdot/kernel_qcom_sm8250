@@ -48,16 +48,6 @@ static void dwc3_gadget_set_connected(struct dwc3 *dwc, bool connected)
 	dwc3_gadget_update_wakelock(dwc);
 }
 
-void dwc3_gadget_set_detached(struct dwc3 *dwc, bool detached)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&dwc->lock, flags);
-	dwc->gadget_detached = detached;
-	dwc3_gadget_update_wakelock(dwc);
-	spin_unlock_irqrestore(&dwc->lock, flags);
-}
-
 static void dwc3_gadget_set_ws(struct dwc3 *dwc, struct wakeup_source *ws)
 {
 	struct wakeup_source *old;
@@ -5108,4 +5098,48 @@ int dwc3_gadget_resume(struct dwc3 *dwc)
 		return 0;
 
 	return dwc3_gadget_soft_connect(dwc);
+}
+
+/**
+ * dwc3_gadget_set_detached - follow the role switch while in device mode
+ * @dwc: pointer to our context structure
+ * @detached: whether the role switch reports no peripheral connection
+ *
+ * The PHY can keep reporting a valid VBUS session after the cable is gone. No
+ * disconnect event comes then, and the functions wait for a host that left.
+ * Take the gadget off the bus instead, and put it back with the next cable.
+ */
+void dwc3_gadget_set_detached(struct dwc3 *dwc, bool detached)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	dwc->gadget_detached = detached;
+	dwc3_gadget_update_wakelock(dwc);
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
+	/* Serialize against __dwc3_set_mode() */
+	mutex_lock(&dwc->mutex);
+	if (dwc->current_dr_role != DWC3_GCTL_PRTCAP_DEVICE || !dwc->gadget)
+		goto unlock;
+
+	ret = pm_runtime_resume_and_get(dwc->dev);
+	if (ret)
+		goto unlock;
+
+	/* Serialize against dwc3_gadget_pullup() */
+	mutex_lock(&dwc->connect_mutex);
+	if (detached && dwc->pullups_connected)
+		ret = dwc3_gadget_suspend(dwc);
+	else if (!detached && !dwc->pullups_connected)
+		ret = dwc3_gadget_resume(dwc);
+	mutex_unlock(&dwc->connect_mutex);
+
+	pm_runtime_put(dwc->dev);
+unlock:
+	mutex_unlock(&dwc->mutex);
+	if (ret)
+		dev_warn(dwc->dev, "failed to %s the gadget: %d\n",
+			 detached ? "detach" : "attach", ret);
 }
