@@ -803,7 +803,10 @@ int dw_pcie_wait_for_link(struct dw_pcie *pci)
 		return -ETIMEDOUT;
 	}
 
-	pci_host_common_link_train_delay(pci->max_link_speed);
+	if (pci->config_wait_ms)
+		msleep(pci->config_wait_ms);
+	else
+		pci_host_common_link_train_delay(pci->max_link_speed);
 
 	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	val = dw_pcie_readw_dbi(pci, offset + PCI_EXP_LNKSTA);

@@ -348,6 +348,8 @@ struct qcom_pcie {
 	bool drv_phy_retained;
 	bool hold_l0;
 	bool restore_l1;
+	bool quick_resume;
+	u16 suspend_lnksta;
 	struct qmp *qmp;
 	bool cx_held;
 	bool use_pm_opp;
@@ -377,10 +379,23 @@ static void qcom_pcie_perst_assert(struct qcom_pcie *pcie)
 	__qcom_pcie_perst_assert(pcie, true);
 }
 
+/* Whether the controller resumes with an endpoint that never lost its power. */
+static bool qcom_pcie_quick_resume(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+
+	return pcie->quick_resume && pci->suspended && pci->pp.skip_pwrctrl_off;
+}
+
 static void qcom_pcie_perst_deassert(struct qcom_pcie *pcie)
 {
-	/* Ensure that PERST# has been asserted for at least 100 ms */
-	msleep(PCIE_T_PVPERL_MS);
+	/*
+	 * Ensure that PERST# has been asserted for at least 100 ms after the
+	 * endpoint got its power. If it never lost it, only the 100 us for the
+	 * reference clock apply, which asserting PERST# has waited for.
+	 */
+	if (!qcom_pcie_quick_resume(pcie))
+		msleep(PCIE_T_PVPERL_MS);
 	__qcom_pcie_perst_assert(pcie, false);
 }
 
@@ -2514,6 +2529,7 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 		goto err_pm_runtime_put;
 
 	pp->ops = &qcom_pcie_dw_ops;
+	pcie->quick_resume = of_machine_is_compatible("samsung,r8q");
 
 	ret = qcom_pcie_parse_ports(pcie);
 	if (ret) {
@@ -3202,6 +3218,25 @@ rollback:
 	return restore ?: ret;
 }
 
+/*
+ * The link comes up at 2.5 GT/s and then changes its speed. The votes for the
+ * power domain and the interconnects follow the speed, so let it settle.
+ */
+static void qcom_pcie_wait_for_speed(struct qcom_pcie *pcie)
+{
+	u16 mask = PCI_EXP_LNKSTA_CLS | PCI_EXP_LNKSTA_NLW;
+	struct dw_pcie *pci = pcie->pci;
+	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	u16 val;
+
+	if (read_poll_timeout(readw, val,
+			      (val & mask) == (pcie->suspend_lnksta & mask),
+			      1000, PCIE_RESET_CONFIG_WAIT_MS * USEC_PER_MSEC, false,
+			      pci->dbi_base + offset + PCI_EXP_LNKSTA))
+		dev_warn(pci->dev, "Link was %#x before suspend, now %#x\n",
+			 pcie->suspend_lnksta & mask, val & mask);
+}
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -3222,6 +3257,9 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		}
 		return qcom_pcie_drv_gate(pcie);
 	}
+
+	pcie->suspend_lnksta = readw(pcie->pci->dbi_base + PCI_EXP_LNKSTA +
+				     dw_pcie_find_capability(pcie->pci, PCI_CAP_ID_EXP));
 
 	if (pcie->m3_ep)
 		ret = qcom_pcie_m3_poweroff(pcie);
@@ -3324,6 +3362,7 @@ static int qcom_pcie_m3_restore(struct qcom_pcie *pcie)
 static int qcom_pcie_resume_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
+	bool quick;
 	int ret;
 	const struct qcom_pcie_cfg *pcie_cfg = of_device_get_match_data(dev);
 
@@ -3357,8 +3396,15 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 			goto disable_icc_cpu;
 		}
 
+		/* Samsung's kernel gives both endpoints this long as well. */
+		quick = qcom_pcie_quick_resume(pcie) &&
+			(pcie->suspend_lnksta & PCI_EXP_LNKSTA_DLLLA);
+		if (quick)
+			pcie->pci->config_wait_ms = 10;
+
 		if (pcie->m3_ep) {
 			ret = qcom_pcie_m3_restore(pcie);
+			pcie->pci->config_wait_ms = 0;
 			if (ret) {
 				pcie->m3_failed = true;
 				dev_err(dev, "SDX55 link restore failed: %d\n", ret);
@@ -3367,9 +3413,12 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		} else {
 			/* Empty slots may report -ENODEV or -EIO. */
 			ret = dw_pcie_resume_noirq(pcie->pci);
+			pcie->pci->config_wait_ms = 0;
 			if (ret && ret != -ENODEV && ret != -EIO)
 				goto disable_icc_mem;
 		}
+		if (quick && !ret)
+			qcom_pcie_wait_for_speed(pcie);
 	} else {
 		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
 			if (pcie->use_pm_opp) {
