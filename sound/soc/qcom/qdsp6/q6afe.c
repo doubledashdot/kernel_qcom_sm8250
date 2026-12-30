@@ -120,6 +120,10 @@
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX      0x400c
 /* SLIMbus Tx port on channel 6. */
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX      0x400d
+/* SLIMbus Rx port on channel 7. */
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX      0x400e
+/* SLIMbus Tx port on channel 7. */
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX      0x400f
 #define AFE_PORT_ID_PRIMARY_MI2S_RX         0x1000
 #define AFE_PORT_ID_PRIMARY_MI2S_TX         0x1001
 #define AFE_PORT_ID_SECONDARY_MI2S_RX       0x1002
@@ -701,6 +705,8 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SLIMBUS_5_RX, 1, 1},
 	[SLIMBUS_6_RX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX,
 				SLIMBUS_6_RX, 1, 1},
+	[SLIMBUS_7_RX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX,
+				SLIMBUS_7_RX, 1, 1},
 	[SLIMBUS_0_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_0_TX,
 				SLIMBUS_0_TX, 0, 1},
 	[SLIMBUS_1_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_1_TX,
@@ -715,6 +721,8 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SLIMBUS_5_TX, 0, 1},
 	[SLIMBUS_6_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX,
 				SLIMBUS_6_TX, 0, 1},
+	[SLIMBUS_7_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX,
+				SLIMBUS_7_TX, 0, 1},
 	[PRIMARY_MI2S_RX] = { AFE_PORT_ID_PRIMARY_MI2S_RX,
 				PRIMARY_MI2S_RX, 1, 1},
 	[PRIMARY_MI2S_TX] = { AFE_PORT_ID_PRIMARY_MI2S_TX,
@@ -1073,6 +1081,30 @@ int q6afe_get_port_id(int index)
 	return port_maps[index].port_id;
 }
 EXPORT_SYMBOL_GPL(q6afe_get_port_id);
+
+/*
+ * The rate of a Bluetooth call depends on the codec the headset negotiated:
+ * 8 kHz for CVSD, 16 kHz for mSBC. The SLIMbus port, the voice processor and
+ * the Bluetooth chip all have to use the same one.
+ */
+static unsigned int bt_sco_rate = 16000;
+
+int q6afe_set_bt_sco_rate(unsigned int rate)
+{
+	if (rate != 8000 && rate != 16000)
+		return -EINVAL;
+
+	WRITE_ONCE(bt_sco_rate, rate);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_set_bt_sco_rate);
+
+unsigned int q6afe_get_bt_sco_rate(void)
+{
+	return READ_ONCE(bt_sco_rate);
+}
+EXPORT_SYMBOL_GPL(q6afe_get_bt_sco_rate);
 
 static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 			    struct q6afe_port *port, uint32_t rsp_opcode)
@@ -1811,6 +1843,7 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_4_TX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_TX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_0_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_1_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_2_RX:
@@ -1818,6 +1851,7 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_4_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX:
 		cfg_type = AFE_PARAM_ID_SLIMBUS_CONFIG;
 		break;
 
