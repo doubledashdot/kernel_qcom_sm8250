@@ -752,6 +752,55 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
 	return false;
 }
 
+/**
+ * dpu_encoder_can_switch_mode - whether a mode change can do without a modeset
+ * @drm_enc:	encoder pointer
+ * @old_mode:	mode that is active now
+ * @new_mode:	mode to change to
+ *
+ * A command mode panel refreshes itself, so its rate can change between two
+ * frames. The clocks and everything but the vertical total must stay the same.
+ */
+bool dpu_encoder_can_switch_mode(struct drm_encoder *drm_enc,
+				 const struct drm_display_mode *old_mode,
+				 const struct drm_display_mode *new_mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	const struct msm_display_info *disp_info = &dpu_enc->disp_info;
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct drm_display_mode mode;
+
+	if (disp_info->intf_type != INTF_DSI || !disp_info->is_cmd_mode ||
+	    !msm_dsi_can_switch_mode(priv->kms->dsi[disp_info->h_tile_instance[0]]))
+		return false;
+
+	drm_mode_init(&mode, old_mode);
+	mode.vtotal = new_mode->vtotal;
+
+	return drm_mode_equal(&mode, new_mode);
+}
+
+/* Tell the panel about a new refresh rate. There is no frame in transfer. */
+static void dpu_encoder_switch_mode(struct dpu_encoder_virt *dpu_enc)
+{
+	const struct drm_display_mode *mode = &dpu_enc->base.crtc->state->adjusted_mode;
+	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
+	int i, ret;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		drm_mode_copy(&phys->cached_mode, mode);
+		if (phys->ops.switch_mode)
+			phys->ops.switch_mode(phys);
+	}
+
+	ret = msm_dsi_switch_mode(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[0]], mode);
+	if (ret)
+		DPU_ERROR_ENC(dpu_enc, "failed to change to %d Hz: %d\n",
+			      drm_mode_vrefresh(mode), ret);
+}
+
 static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
 			struct msm_display_info *disp_info)
 {
@@ -2101,6 +2150,11 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 			dpu_encoder_helper_hw_reset(dpu_enc->phys_encs[i]);
 		}
 	}
+
+	/* A modeset updates the cached mode, so this is a change without one. */
+	if (dpu_enc->disp_info.intf_type == INTF_DSI && dpu_enc->disp_info.is_cmd_mode &&
+	    dpu_enc->cur_master->cached_mode.vtotal != drm_enc->crtc->state->adjusted_mode.vtotal)
+		dpu_encoder_switch_mode(dpu_enc);
 
 	if (dpu_enc->dsc)
 		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);

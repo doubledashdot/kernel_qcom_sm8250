@@ -345,6 +345,40 @@ int drm_panel_bridge_set_orientation(struct drm_connector *connector,
 }
 EXPORT_SYMBOL(drm_panel_bridge_set_orientation);
 
+/**
+ * drm_panel_bridge_can_switch_mode - Whether the panel can change its mode
+ * without being turned off
+ * @bridge: The bridge to be checked, may be of any type.
+ *
+ * Returns true if drm_panel_bridge_switch_mode() can be used.
+ */
+bool drm_panel_bridge_can_switch_mode(struct drm_bridge *bridge)
+{
+	return bridge && drm_bridge_is_panel(bridge) &&
+	       drm_bridge_to_panel(bridge)->funcs->switch_mode;
+}
+EXPORT_SYMBOL(drm_panel_bridge_can_switch_mode);
+
+/**
+ * drm_panel_bridge_switch_mode - Change the mode of a panel that is on
+ * @bridge: The panel bridge.
+ * @mode: The new mode, which only differs in its vertical total.
+ *
+ * Returns 0 on success, negative errno on failure.
+ */
+int drm_panel_bridge_switch_mode(struct drm_bridge *bridge,
+				 const struct drm_display_mode *mode)
+{
+	struct drm_panel *panel;
+
+	if (!drm_panel_bridge_can_switch_mode(bridge))
+		return -EOPNOTSUPP;
+
+	panel = drm_bridge_to_panel(bridge);
+	return panel->funcs->switch_mode(panel, mode);
+}
+EXPORT_SYMBOL(drm_panel_bridge_switch_mode);
+
 static void devm_drm_panel_bridge_release(struct device *dev, void *res)
 {
 	struct drm_bridge *bridge = *(struct drm_bridge **)res;

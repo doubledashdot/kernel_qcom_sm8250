@@ -14,6 +14,24 @@ bool msm_dsi_is_cmd_mode(struct msm_dsi *msm_dsi)
 	return !(host_flags & MIPI_DSI_MODE_VIDEO);
 }
 
+/* Whether the refresh rate can change while the panel stays on. */
+bool msm_dsi_can_switch_mode(struct msm_dsi *msm_dsi)
+{
+	return msm_dsi_is_cmd_mode(msm_dsi) && !msm_dsi_is_bonded_dsi(msm_dsi) &&
+	       drm_panel_bridge_can_switch_mode(msm_dsi->next_bridge);
+}
+
+int msm_dsi_switch_mode(struct msm_dsi *msm_dsi, const struct drm_display_mode *mode)
+{
+	/* The host reads its mode again when it is turned on the next time. */
+	int ret = msm_dsi_host_set_display_mode(msm_dsi->host, mode);
+
+	if (ret)
+		return ret;
+
+	return drm_panel_bridge_switch_mode(msm_dsi->next_bridge, mode);
+}
+
 struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)
 {
 	return msm_dsi_host_get_dsc_config(msm_dsi->host);
