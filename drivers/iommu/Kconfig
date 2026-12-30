@@ -3,6 +3,20 @@
 config IOMMU_IOVA
 	tristate
 
+config IOMMU_IOVA_ALIGNMENT
+	int "Maximum alignment of I/O virtual addresses (as a page order)"
+	depends on IOMMU_IOVA
+	range 4 10
+	default 9
+	help
+	  The DMA API aligns each buffer to its size, rounded up to a power of
+	  two. Large buffers waste much of the address space that way: a video
+	  frame of 34.5 MB takes 64 MB. A device with a 32-bit address space
+	  can run out of it while a third of it is still free.
+
+	  Buffers larger than this order are only aligned to it. The default
+	  of 9 is 2 MB with 4 KB pages, which still allows block mappings.
+
 # IOMMU_API always gets selected by whoever wants it.
 config IOMMU_API
 	bool
