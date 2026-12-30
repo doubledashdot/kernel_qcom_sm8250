@@ -565,6 +565,37 @@ static int panel_r8q_enable(struct drm_panel *panel)
 	return 0;
 }
 
+/*
+ * Change the refresh rate while the panel shows a picture. The other values
+ * that Samsung's driver sends along are the same for 60 and 120 Hz.
+ */
+static int panel_r8q_switch_mode(struct drm_panel *panel, const struct drm_display_mode *mode)
+{
+	struct s6e3fc3 *ctx = to_panel_r8q(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	struct mipi_dsi_multi_context lock_ctx = { .dsi = ctx->dsi };
+	unsigned int rate = drm_mode_vrefresh(mode) <= 60 ? 60 : 120;
+
+	guard(mutex)(&ctx->bl_lock);
+	if (!ctx->enabled || rate == ctx->refresh_rate)
+		return 0;
+
+	s6e3fc3_key_lvl2_on(&dsi_ctx);
+	if (ctx->variant == R8Q_PANEL_S6E3FC3) {
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x60, rate == 60 ? 0x00 : 0x08, 0x00);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
+	} else {
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x60, rate == 60 ? 0x00 : 0x10);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
+	}
+	s6e3fc3_key_lvl2_off(&lock_ctx);
+
+	if (!dsi_ctx.accum_err)
+		ctx->refresh_rate = rate;
+
+	return dsi_ctx.accum_err ?: lock_ctx.accum_err;
+}
+
 static int panel_r8q_disable(struct drm_panel *panel)
 {
 	struct s6e3fc3 *ctx = to_panel_r8q(panel);
@@ -723,6 +754,7 @@ static const struct drm_panel_funcs s6e3fc3_panel_funcs = {
 	.disable = panel_r8q_disable,
 	.unprepare = panel_r8q_unprepare,
 	.get_modes = panel_r8q_get_modes,
+	.switch_mode = panel_r8q_switch_mode,
 };
 
 static int s6e3fc3_set_hbm(struct s6e3fc3 *ctx, bool enable, u16 level)
