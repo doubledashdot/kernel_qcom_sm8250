@@ -1549,7 +1549,31 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 			new_crtc_state->mode_changed = true;
 	}
 
+	to_dpu_crtc_state(new_crtc_state)->needs_modeset = new_crtc_state->mode_changed;
+
 	return 0;
+}
+
+/* Whether only the refresh rate changes, and the panel can do that live. */
+static bool dpu_crtc_can_switch_mode(struct drm_crtc *crtc, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old_state = drm_atomic_get_old_crtc_state(state, crtc);
+	struct drm_crtc_state *new_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_encoder *drm_enc;
+
+	if (!new_state->mode_changed || new_state->active_changed ||
+	    new_state->connectors_changed || !old_state->active || !new_state->active ||
+	    to_dpu_crtc_state(new_state)->needs_modeset ||
+	    hweight32(new_state->encoder_mask) != 1)
+		return false;
+
+	drm_for_each_encoder_mask(drm_enc, crtc->dev, new_state->encoder_mask) {
+		if (!dpu_encoder_can_switch_mode(drm_enc, &old_state->adjusted_mode,
+						 &new_state->adjusted_mode))
+			return false;
+	}
+
+	return true;
 }
 
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
@@ -1566,6 +1590,10 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	int rc = 0;
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+
+	/* The encoder changes the mode with the next frame then. */
+	if (dpu_crtc_can_switch_mode(crtc, state))
+		crtc_state->mode_changed = false;
 
 	/*
 	 * Don't reallocate resources if only ACTIVE changed, and skip

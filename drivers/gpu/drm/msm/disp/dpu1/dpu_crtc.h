@@ -224,6 +224,9 @@ struct dpu_crtc_state {
 	u32 num_ctls;
 	struct dpu_hw_ctl *hw_ctls[CRTC_DUAL_MIXERS];
 
+	/* A property other than the mode asked for a modeset in this state */
+	bool needs_modeset;
+
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
 };

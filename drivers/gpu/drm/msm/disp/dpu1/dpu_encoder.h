@@ -87,6 +87,10 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
 				 struct drm_atomic_commit *state,
 				 const struct drm_display_mode *adj_mode);
 
+bool dpu_encoder_can_switch_mode(struct drm_encoder *drm_enc,
+				 const struct drm_display_mode *old_mode,
+				 const struct drm_display_mode *new_mode);
+
 bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_commit *state);
 
 void dpu_encoder_prepare_wb_job(struct drm_encoder *drm_enc,
