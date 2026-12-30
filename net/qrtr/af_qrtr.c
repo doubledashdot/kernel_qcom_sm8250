@@ -90,6 +90,9 @@ struct qrtr_cb {
 
 #define QRTR_TYPE_NAME_BCAST	8
 
+/* How long to wait for a remote that has to send its HELLO first */
+#define QRTR_REMOTE_HELLO_TIMEOUT_MS	500
+
 #define QRTR_HDR_MAX_SIZE max_t(size_t, sizeof(struct qrtr_hdr_v1), \
 					sizeof(struct qrtr_hdr_v2))
 
@@ -684,6 +687,8 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	if (cb->type == QRTR_TYPE_HELLO) {
 		/* Pairs with smp_load_acquire() in qrtr_hello_work() */
 		smp_store_release(&node->hello_rcvd, true);
+		if (ep->remote_hello_first && !READ_ONCE(node->hello_sent))
+			mod_delayed_work(system_percpu_wq, &node->say_hello, 0);
 	}
 
 	if (cb->type == QRTR_TYPE_DATA && (cb->dst_node == QRTR_NODE_BCAST ||
@@ -875,8 +880,13 @@ int qrtr_endpoint_register(struct qrtr_endpoint *ep, unsigned int nid)
 	mutex_unlock(&qrtr_node_lock);
 	ep->node = node;
 
-	/* Initiate HELLO handshake from the core layer */
-	schedule_delayed_work(&node->say_hello, 0);
+	/*
+	 * Initiate HELLO handshake from the core layer. If the remote has to be
+	 * first, its HELLO triggers ours, and the delay is only a fallback.
+	 */
+	schedule_delayed_work(&node->say_hello,
+			      ep->remote_hello_first ?
+			      msecs_to_jiffies(QRTR_REMOTE_HELLO_TIMEOUT_MS) : 0);
 
 	return 0;
 }
