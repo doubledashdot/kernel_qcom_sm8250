@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/qcom,qca6390-bt-codec.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm QCA6390 Bluetooth SLIMbus call audio
+
+maintainers:
+  - s-k-y.e <doubledashdot@gmail.com>
+
+description:
+  The QCA6390 Bluetooth chip exchanges the audio of calls with the audio DSP
+  over SLIMbus. It is only on the bus while Bluetooth is on, so this node
+  refers to its SLIMbus devices instead of being one of them.
+
+allOf:
+  - $ref: dai-common.yaml#
+
+properties:
+  compatible:
+    const: qcom,qca6390-bt-codec
+
+  qcom,slim-dev:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SLIMbus device that carries the audio streams
+
+  qcom,slim-ifc-dev:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SLIMbus interface device that holds the port registers
+
+  '#sound-dai-cells':
+    const: 1
+    description: 0 for the audio to the headset, 1 for the audio from it
+
+required:
+  - compatible
+  - qcom,slim-dev
+  - qcom,slim-ifc-dev
+  - '#sound-dai-cells'
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    bluetooth-codec {
+        compatible = "qcom,qca6390-bt-codec";
+        qcom,slim-dev = <&bt_slim_pgd>;
+        qcom,slim-ifc-dev = <&bt_slim_ifd>;
+        #sound-dai-cells = <1>;
+    };
