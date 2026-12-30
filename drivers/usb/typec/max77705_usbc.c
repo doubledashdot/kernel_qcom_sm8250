@@ -245,6 +245,7 @@ struct max77705_usbc {
 	enum typec_orientation last_orient;
 	bool vbus_enabled;
 	bool vbus_suppressed;
+	bool source;			/* what the charger was told */
 	bool dp_active;
 	bool dp_mux_enabled;
 	u16 dp_svid;
@@ -642,6 +643,37 @@ static void max77705_usbc_set_input_limit(struct max77705_usbc *usbc, int ua)
 	power_supply_put(psy);
 }
 
+/* CCSTAT_UFP: the partner takes power, unless a PD message swapped the roles. */
+static bool max77705_usbc_is_source(struct max77705_usbc *usbc, u8 cc_stat)
+{
+	return cc_stat == CCSTAT_UFP && !usbc->vbus_suppressed && !usbc->pd_active;
+}
+
+/*
+ * The firmware turns VBUS on by itself while the port is a source. All that the
+ * charger sees is a valid input, so tell it that this is not a power supply.
+ */
+static void max77705_usbc_update_source(struct max77705_usbc *usbc, u8 cc_stat,
+					unsigned int bc)
+{
+	bool source = max77705_usbc_is_source(usbc, cc_stat);
+	union power_supply_propval val = { .intval = !source };
+	struct power_supply *psy;
+
+	/* After a detach, VBUS takes a moment to drop */
+	if (cc_stat == CCSTAT_NONE && (bc & BC_STATUS_VBUSDET))
+		return;
+	if (source == usbc->source)
+		return;
+
+	psy = power_supply_get_by_name(charger_name);
+	if (!psy)
+		return;
+	if (!power_supply_set_property(psy, POWER_SUPPLY_PROP_ONLINE, &val))
+		usbc->source = source;
+	power_supply_put(psy);
+}
+
 static int max77705_usbc_enable_altmode(struct max77705_usbc *usbc, u8 mode);
 static int max77705_usbc_vdm_send_discover_id(struct max77705_usbc *usbc);
 static void max77705_usbc_check_srccap(struct max77705_usbc *usbc);
@@ -822,6 +854,8 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 		}
 	}
 
+	max77705_usbc_update_source(usbc, cc_stat, bc);
+
 	/*
 	 * On boot or DRP links, MAX77705 can report CCSTAT_DFP while a PC host
 	 * is already driving VBUS and BC1.2 SDP/CDP on D+/D-. Keep DWC3 in
@@ -892,7 +926,9 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 		if (usbc->port) {
 			typec_set_data_role(usbc->port,
 					    pd_dfp ? TYPEC_HOST : TYPEC_DEVICE);
-			typec_set_pwr_role(usbc->port, TYPEC_SINK);
+			typec_set_pwr_role(usbc->port,
+					   max77705_usbc_is_source(usbc, cc_stat) ?
+					   TYPEC_SOURCE : TYPEC_SINK);
 		}
 		if ((bc & BC_STATUS_VBUSDET) &&
 		    pd_dfp && !usbc->dp_id_sent && !usbc->dp_svid) {
@@ -975,6 +1011,9 @@ static void max77705_usbc_host_poll_work(struct work_struct *work)
 		bool can_vdm = (cc_stat == CCSTAT_DFP && !host_sdp) ||
 			       (cc_stat == CCSTAT_UFP &&
 				((bc & BC_STATUS_VBUSDET) || (pd1 & BIT(6))));
+
+		/* The power roles can swap without an attach event */
+		max77705_usbc_update_source(usbc, cc_stat, bc);
 
 		if (usbc->last_role == USB_ROLE_HOST &&
 		    (cc_stat == CCSTAT_DFP || cc_stat == CCSTAT_UFP) &&
@@ -1725,12 +1764,12 @@ static int max77705_usbc_probe(struct i2c_client *client)
 		dev_warn(dev, "no IRQ, attach changes will not be seen\n");
 	}
 
-	/* Disable false Water Detect (SBU AUX triggers it), enable DRP & AltMode. */
+	/* Let the firmware turn VBUS on as a source, enable DRP & AltMode. */
 	if (usbc->irq > 0) {
-		u8 woff = 0x02;
+		u8 auto_vbus = 0x02;
 		u8 drp = BIT(4) | BIT(3) | BIT(0);
 
-		max77705_usbc_cmd(usbc, OPCODE_FACTORY_TEST, &woff, 1, NULL, 0);
+		max77705_usbc_cmd(usbc, OPCODE_FACTORY_TEST, &auto_vbus, 1, NULL, 0);
 		max77705_usbc_cmd(usbc, OPCODE_CCCTRL1_W, &drp, 1, NULL, 0);
 		max77705_usbc_enable_altmode(usbc, ALTMODE_ENABLE_SRC_VDM);
 		usbc->altmode_on = true;
@@ -1756,6 +1795,7 @@ static void max77705_usbc_remove(struct i2c_client *client)
 	regmap_write(usbc->regmap, USBC_REG_VDM_INT_M, 0xff);
 	max77705_usbc_set_dp(usbc, false, false);
 	max77705_usbc_set_vbus(usbc, false);
+	max77705_usbc_update_source(usbc, CCSTAT_NONE, 0);
 	if (usbc->dp_alt)
 		typec_unregister_altmode(usbc->dp_alt);
 	if (usbc->port)
