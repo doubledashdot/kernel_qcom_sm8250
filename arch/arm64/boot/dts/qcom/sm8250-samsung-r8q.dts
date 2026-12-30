@@ -1000,6 +1000,15 @@
 };
 
 / {
+	bt_codec: bluetooth-codec {
+		compatible = "qcom,qca6390-bt-codec";
+		qcom,slim-dev = <&bt_slim_pgd>;
+		qcom,slim-ifc-dev = <&bt_slim_ifd>;
+		#sound-dai-cells = <1>;
+	};
+};
+
+/ {
 	/* Rear ultra-wide module LDO, downstream "RCAM2_LDO_EN". */
 	vreg_cam_uw: regulator-cam-uw {
 		compatible = "regulator-fixed";
@@ -1652,6 +1661,31 @@
 	};
 };
 
+&slimbam {
+	status = "okay";
+};
+
+/* Call audio of the QCA6390 Bluetooth chip */
+&slim {
+	status = "okay";
+
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		bt_slim_ifd: ifd@0,0 {
+			compatible = "slim217,220";
+			reg = <0 0>;
+		};
+
+		bt_slim_pgd: codec@1,0 {
+			compatible = "slim217,220";
+			reg = <1 0>;
+		};
+	};
+};
+
 &sound {
 	compatible = "qcom,sm8250-sndcard";
 	model = "Samsung-Galaxy-S20-FE";
@@ -1716,6 +1750,38 @@
 
 		codec {
 			sound-dai = <&vamacro 0>;
+		};
+	};
+
+	bt-sco-rx-dai-link {
+		link-name = "BT SCO Playback";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&bt_codec 0>;
+		};
+	};
+
+	bt-sco-tx-dai-link {
+		link-name = "BT SCO Capture";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&bt_codec 1>;
 		};
 	};
 };
