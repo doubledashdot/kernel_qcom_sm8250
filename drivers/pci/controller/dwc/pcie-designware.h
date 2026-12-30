@@ -569,6 +569,7 @@ struct dw_pcie {
 	unsigned long		caps;
 	int			num_lanes;
 	int			max_link_speed;
+	u32			config_wait_ms;	/* 0: wait as the spec requires */
 	u8			n_fts[2];
 	struct dw_edma_chip	edma;
 	phys_addr_t		edma_reg_phys;
