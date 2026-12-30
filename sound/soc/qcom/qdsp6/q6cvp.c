@@ -213,7 +213,8 @@ struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
 }
 EXPORT_SYMBOL_GPL(q6cvp_session_create_v3);
 
-int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx)
+int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx,
+			    unsigned int channels)
 {
 	struct vss_icommon_cmd_set_param_v2_cmd cmd;
 
@@ -231,18 +232,12 @@ int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx)
 	cmd.param_data.param_size = sizeof(struct vss_param_vocproc_dev_channel_info);
 	cmd.param_data.reserved = 0;
 
-	if (is_tx)
-		cmd.param_data.channel_info.num_channels = 1;
-	else
-		cmd.param_data.channel_info.num_channels = 2;
+	cmd.param_data.channel_info.num_channels = channels;
 
 	cmd.param_data.channel_info.bits_per_sample = 16;
 	cmd.param_data.channel_info.channel_mapping[0] = 1;
 
-	if (is_tx)
-		cmd.param_data.channel_info.channel_mapping[1] = 0;
-	else
-		cmd.param_data.channel_info.channel_mapping[1] = 1;
+	cmd.param_data.channel_info.channel_mapping[1] = channels > 1;
 
 	cmd.param_data.channel_info.channel_mapping[2] = 0;
 	cmd.param_data.channel_info.channel_mapping[3] = 0;
@@ -255,7 +250,8 @@ int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx)
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_channel_info);
 
-int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx)
+int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx,
+			    unsigned int channels, unsigned int rate)
 {
 	struct vss_icommon_cmd_set_param_v2_cmd cmd;
 
@@ -275,19 +271,13 @@ int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx
 
 	cmd.param_data.media_format_info.port_id = port_id;
 
-	if (is_tx)
-		cmd.param_data.media_format_info.num_channels = 1;
-	else
-		cmd.param_data.media_format_info.num_channels = 2;
+	cmd.param_data.media_format_info.num_channels = channels;
 
 	cmd.param_data.media_format_info.bits_per_sample = 16;
-	cmd.param_data.media_format_info.sample_rate = 48000;
+	cmd.param_data.media_format_info.sample_rate = rate;
 	cmd.param_data.media_format_info.channel_mapping[0] = 1;
 
-	if (is_tx)
-		cmd.param_data.media_format_info.channel_mapping[1] = 0;
-	else
-		cmd.param_data.media_format_info.channel_mapping[1] = 1;
+	cmd.param_data.media_format_info.channel_mapping[1] = channels > 1;
 
 	cmd.param_data.media_format_info.channel_mapping[2] = 0;
 	cmd.param_data.media_format_info.channel_mapping[3] = 0;

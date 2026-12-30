@@ -7,6 +7,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
 #include "q6afe.h"
 #include "q6cvp.h"
 #include "q6cvs.h"
@@ -47,21 +48,33 @@ static inline struct q6voice_session *session_create(enum q6voice_path_type type
 	return q6cvp_session_create(type, tx_port, rx_port, tx_topo, rx_topo);
 }
 
-static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
-						 int tx_port, int rx_port,
-						 u32 tx_topo, u32 rx_topo)
+static unsigned int q6voice_port_rate(int port)
 {
+	if (port == SLIMBUS_7_RX || port == SLIMBUS_7_TX)
+		return q6afe_get_bt_sco_rate();
+
+	return 48000;
+}
+
+static struct q6voice_session *session_create_v3(struct q6voice_path *p)
+{
+	int tx_port = q6afe_get_port_id(p->tx_port);
+	int rx_port = q6afe_get_port_id(p->rx_port);
+	unsigned int rx_channels = p->rx_port == SLIMBUS_7_RX ? 1 : 2;
 	struct q6voice_session *cvp;
 
-	cvp = q6cvp_session_create_v3(type, tx_port, rx_port, tx_topo, rx_topo);
+	cvp = q6cvp_session_create_v3(p->type, tx_port, rx_port, p->tx_topo,
+				      p->rx_topo);
 	if (IS_ERR(cvp))
 		return cvp;
 
-	q6cvp_send_channel_info(cvp, false);
-	q6cvp_send_channel_info(cvp, true);
+	q6cvp_send_channel_info(cvp, false, rx_channels);
+	q6cvp_send_channel_info(cvp, true, 1);
 
-	q6cvp_send_media_format(cvp, rx_port, false);
-	q6cvp_send_media_format(cvp, tx_port, true);
+	q6cvp_send_media_format(cvp, rx_port, false, rx_channels,
+				q6voice_port_rate(p->rx_port));
+	q6cvp_send_media_format(cvp, tx_port, true, 1,
+				q6voice_port_rate(p->tx_port));
 
 	q6cvp_topology_commit(cvp);
 
@@ -131,10 +144,7 @@ static int q6voice_path_start(struct q6voice_path *p)
 	cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
 	if (!cvp) {
 		if (p->v->cvd_v2_3)
-			cvp = session_create_v3(p->type,
-						q6afe_get_port_id(p->tx_port),
-						q6afe_get_port_id(p->rx_port),
-						p->tx_topo, p->rx_topo);
+			cvp = session_create_v3(p);
 		else
 			cvp = session_create(p->type,
 					     q6afe_get_port_id(p->tx_port),
