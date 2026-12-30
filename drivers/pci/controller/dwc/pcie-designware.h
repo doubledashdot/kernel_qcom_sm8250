@@ -70,6 +70,9 @@
 #define LINK_WAIT_MAX_IATU_RETRIES	5
 #define LINK_WAIT_IATU			9
 
+/* How often to check whether the link is up */
+#define LINK_WAIT_POLL_US		2000
+
 /* Synopsys-specific PCIe configuration registers */
 #define PORT_FORCE_LINK			0x708		/* Port Force Link */
 /* Bit[7:0] LINK_NUM: Link Number. Not used for endpoint */
