@@ -677,6 +677,10 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 	struct ath11k *ar = hw->priv;
 	int ret;
 
+	/* The restart after resume restores the connection */
+	if (test_bit(ATH11K_FLAG_FW_LOST, &ar->ab->dev_flags))
+		return 0;
+
 	ret = ath11k_mac_wait_tx_complete(ar);
 	if (ret) {
 		ath11k_warn(ar->ab, "failed to wait tx complete: %d\n", ret);
@@ -758,6 +762,8 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 	goto exit;
 
 wakeup:
+	ath11k_hif_ce_irq_enable(ar->ab);
+	ath11k_hif_irq_enable(ar->ab);
 	ath11k_wow_wakeup(ar->ab);
 
 cleanup:
@@ -782,16 +788,21 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
 	struct ath11k *ar = hw->priv;
 	int ret;
 
+	if (test_bit(ATH11K_FLAG_FW_LOST, &ar->ab->dev_flags))
+		return 0;
+
 	mutex_lock(&ar->conf_mutex);
 
 	ret = ath11k_hif_resume(ar->ab);
+
+	/* The recovery disables the interrupts again */
+	ath11k_hif_ce_irq_enable(ar->ab);
+	ath11k_hif_irq_enable(ar->ab);
+
 	if (ret) {
 		ath11k_warn(ar->ab, "failed to resume hif: %d\n", ret);
 		goto exit;
 	}
-
-	ath11k_hif_ce_irq_enable(ar->ab);
-	ath11k_hif_irq_enable(ar->ab);
 
 	ret = ath11k_dp_rx_pktlog_start(ar->ab);
 	if (ret) {
@@ -836,6 +847,14 @@ exit:
 	if (ret) {
 		switch (ar->state) {
 		case ATH11K_STATE_ON:
+			/* Reconfiguring now would need a running firmware.
+			 * Its restart after resume reconfigures mac80211.
+			 */
+			ath11k_core_fw_lost(ar->ab);
+			if (test_bit(ATH11K_FLAG_FW_LOST, &ar->ab->dev_flags)) {
+				ret = 0;
+				break;
+			}
 			ar->state = ATH11K_STATE_RESTARTING;
 			ret = 1;
 			break;

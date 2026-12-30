@@ -32,6 +32,7 @@ struct ath11k_hif_ops {
 	void (*ce_irq_disable)(struct ath11k_base *ab);
 	void (*get_ce_msi_idx)(struct ath11k_base *ab, u32 ce_id, u32 *msi_idx);
 	void (*coredump_download)(struct ath11k_base *ab);
+	int (*recover)(struct ath11k_base *ab);
 };
 
 static inline void ath11k_hif_ce_irq_enable(struct ath11k_base *ab)
@@ -72,6 +73,15 @@ static inline int ath11k_hif_power_up(struct ath11k_base *ab)
 		return -EOPNOTSUPP;
 
 	return ab->hif.ops->power_up(ab);
+}
+
+/* Make the device accessible after its firmware was lost in system suspend */
+static inline int ath11k_hif_recover(struct ath11k_base *ab)
+{
+	if (!ab->hif.ops->recover)
+		return -EOPNOTSUPP;
+
+	return ab->hif.ops->recover(ab);
 }
 
 static inline void ath11k_hif_power_down(struct ath11k_base *ab, bool is_suspend)

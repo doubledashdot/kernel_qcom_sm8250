@@ -10,6 +10,7 @@
 #include <linux/remoteproc.h>
 #include <linux/firmware.h>
 #include <linux/of.h>
+#include <linux/pm_wakeup.h>
 
 #include "core.h"
 #include "dp_tx.h"
@@ -1155,6 +1156,24 @@ static int ath11k_core_continue_suspend_resume(struct ath11k_base *ab)
 	return 1;
 }
 
+/* The firmware did not survive a system suspend. Make its users fail at once
+ * rather than after a timeout each. The PM notifier starts the recovery when
+ * the system is up again, as devices cannot be probed before that.
+ */
+void ath11k_core_fw_lost(struct ath11k_base *ab)
+{
+	if (ab->hif.bus != ATH11K_BUS_PCI ||
+	    test_and_set_bit(ATH11K_FLAG_FW_LOST, &ab->dev_flags))
+		return;
+
+	ath11k_warn(ab, "firmware lost in system suspend, restarting it after resume\n");
+
+	set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+	wake_up(&ab->wmi_ab.tx_credits_wq);
+	wake_up(&ab->peer_mapping_wq);
+}
+
 static int ath11k_core_suspend_wow(struct ath11k_base *ab)
 {
 	int ret;
@@ -1197,6 +1216,8 @@ static int ath11k_core_suspend_wow(struct ath11k_base *ab)
 	ret = ath11k_hif_suspend(ab);
 	if (ret) {
 		ath11k_warn(ab, "failed to suspend hif: %d\n", ret);
+		ath11k_hif_ce_irq_enable(ab);
+		ath11k_hif_irq_enable(ab);
 		return ret;
 	}
 
@@ -1258,8 +1279,19 @@ int ath11k_core_suspend(struct ath11k_base *ab)
 	if (ret <= 0)
 		return ret;
 
-	if (ab->actual_pm_policy == ATH11K_PM_WOW)
-		return ath11k_core_suspend_wow(ab);
+	if (ab->actual_pm_policy == ATH11K_PM_WOW) {
+		if (test_bit(ATH11K_FLAG_FW_LOST, &ab->dev_flags))
+			return 0;
+
+		/* The system suspends regardless, and PCI powers the link
+		 * down under a firmware that is not prepared for it.
+		 */
+		ret = ath11k_core_suspend_wow(ab);
+		if (ret)
+			ath11k_core_fw_lost(ab);
+
+		return ret;
+	}
 
 	return ath11k_core_suspend_default(ab);
 }
@@ -1348,13 +1380,15 @@ static int ath11k_core_resume_wow(struct ath11k_base *ab)
 	int ret;
 
 	ret = ath11k_hif_resume(ab);
+
+	/* The recovery disables the interrupts again */
+	ath11k_hif_ce_irq_enable(ab);
+	ath11k_hif_irq_enable(ab);
+
 	if (ret) {
 		ath11k_warn(ab, "failed to resume hif during resume: %d\n", ret);
 		return ret;
 	}
-
-	ath11k_hif_ce_irq_enable(ab);
-	ath11k_hif_irq_enable(ab);
 
 	ret = ath11k_dp_rx_pktlog_start(ab);
 	if (ret) {
@@ -1380,8 +1414,16 @@ int ath11k_core_resume(struct ath11k_base *ab)
 	if (ret <= 0)
 		return ret;
 
-	if (ab->actual_pm_policy == ATH11K_PM_WOW)
-		return ath11k_core_resume_wow(ab);
+	if (ab->actual_pm_policy == ATH11K_PM_WOW) {
+		if (test_bit(ATH11K_FLAG_FW_LOST, &ab->dev_flags))
+			return 0;
+
+		ret = ath11k_core_resume_wow(ab);
+		if (ret)
+			ath11k_core_fw_lost(ab);
+
+		return ret;
+	}
 
 	return ath11k_core_resume_default(ab);
 }
@@ -2537,9 +2579,37 @@ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)
 	complete(&ab->driver_recovery);
 }
 
+static bool ath11k_core_radio_restarting(struct ath11k_base *ab)
+{
+	struct ath11k *ar;
+	int i;
+
+	for (i = 0; i < ab->num_radios; i++) {
+		ar = ab->pdevs[i].ar;
+		if (ar && (ar->state == ATH11K_STATE_RESTARTING ||
+			   ar->state == ATH11K_STATE_RESTARTED))
+			return true;
+	}
+
+	return false;
+}
+
+/* mac80211 only completes the reset of a radio that was running */
+static void ath11k_core_reset_done(struct ath11k_base *ab, bool success)
+{
+	ab->is_reset = false;
+	atomic_dec(&ab->reset_count);
+	if (success)
+		atomic_set(&ab->fail_cont_count, 0);
+	else
+		atomic_inc(&ab->fail_cont_count);
+	complete(&ab->reset_complete);
+}
+
 static void ath11k_core_restart(struct work_struct *work)
 {
 	struct ath11k_base *ab = container_of(work, struct ath11k_base, restart_work);
+	bool idle_reset = ab->is_reset && !ath11k_core_radio_restarting(ab);
 	int ret;
 
 	ret = ath11k_core_reconfigure_on_crash(ab);
@@ -2548,10 +2618,14 @@ static void ath11k_core_restart(struct work_struct *work)
 		return;
 	}
 
-	if (ab->is_reset)
-		complete_all(&ab->reconfigure_complete);
+	clear_bit(ATH11K_FLAG_FW_LOST, &ab->dev_flags);
+	__pm_relax(ab->recovery_ws);
 
-	if (!ab->is_reset)
+	if (idle_reset)
+		ath11k_core_reset_done(ab, true);
+	else if (ab->is_reset)
+		complete_all(&ab->reconfigure_complete);
+	else
 		ath11k_core_post_reconfigure_recovery(ab);
 
 	complete(&ab->restart_completed);
@@ -2560,7 +2634,8 @@ static void ath11k_core_restart(struct work_struct *work)
 static void ath11k_core_reset(struct work_struct *work)
 {
 	struct ath11k_base *ab = container_of(work, struct ath11k_base, reset_work);
-	int reset_count, fail_cont_count;
+	bool fw_lost = test_bit(ATH11K_FLAG_FW_LOST, &ab->dev_flags);
+	int reset_count, fail_cont_count, ret, i;
 	long time_left;
 
 	if (!(test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))) {
@@ -2573,12 +2648,30 @@ static void ath11k_core_reset(struct work_struct *work)
 	 */
 	fail_cont_count = atomic_read(&ab->fail_cont_count);
 
-	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FINAL)
+	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FINAL ||
+	    (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FIRST &&
+	     time_before(jiffies, ab->reset_fail_timeout))) {
+		__pm_relax(ab->recovery_ws);
 		return;
+	}
 
-	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FIRST &&
-	    time_before(jiffies, ab->reset_fail_timeout))
-		return;
+	if (fw_lost) {
+		for (i = 0; i < ATH11K_RECOVERY_LINK_TRIES; i++) {
+			if (i)
+				msleep(1000);
+
+			ret = ath11k_hif_recover(ab);
+			if (!ret)
+				break;
+		}
+
+		/* Leave the rest alone. The next suspend retrains the link. */
+		if (ret) {
+			ath11k_warn(ab, "failed to recover device: %d\n", ret);
+			__pm_relax(ab->recovery_ws);
+			return;
+		}
+	}
 
 	reset_count = atomic_inc_return(&ab->reset_count);
 
@@ -2611,7 +2704,9 @@ static void ath11k_core_reset(struct work_struct *work)
 	reinit_completion(&ab->recovery_start);
 	atomic_set(&ab->recovery_start_count, 0);
 
-	ath11k_coredump_collect(ab);
+	/* There is no crash to dump if the firmware is gone */
+	if (!fw_lost)
+		ath11k_coredump_collect(ab);
 	ath11k_core_pre_reconfigure_recovery(ab);
 
 	reinit_completion(&ab->reconfigure_complete);
@@ -2619,11 +2714,18 @@ static void ath11k_core_reset(struct work_struct *work)
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "waiting recovery start...\n");
 
-	time_left = wait_for_completion_timeout(&ab->recovery_start,
-						ATH11K_RECOVER_START_TIMEOUT_HZ);
+	if (ath11k_core_radio_restarting(ab))
+		wait_for_completion_timeout(&ab->recovery_start,
+					    ATH11K_RECOVER_START_TIMEOUT_HZ);
 
 	ath11k_hif_power_down(ab, false);
-	ath11k_hif_power_up(ab);
+	ret = ath11k_hif_power_up(ab);
+	if (ret && fw_lost) {
+		ath11k_warn(ab, "failed to restart lost firmware: %d\n", ret);
+		ath11k_core_reset_done(ab, false);
+		__pm_relax(ab->recovery_ws);
+		return;
+	}
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset started\n");
 }
@@ -2680,10 +2782,27 @@ static int ath11k_core_pm_notify(struct notifier_block *nb,
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
+		/* A suspend in the middle of a recovery would break it. The
+		 * wakeup source expires if the recovery hangs.
+		 */
+		if (ab->recovery_ws && ab->recovery_ws->active)
+			return notifier_from_errno(-EBUSY);
+
 		ab->actual_pm_policy = ab->pm_policy;
 		break;
 	case PM_HIBERNATION_PREPARE:
 		ab->actual_pm_policy = ATH11K_PM_DEFAULT;
+		break;
+	case PM_POST_SUSPEND:
+		if (!test_bit(ATH11K_FLAG_FW_LOST, &ab->dev_flags))
+			break;
+
+		__pm_wakeup_event(ab->recovery_ws, ATH11K_RECOVERY_AWAKE_MS);
+
+		spin_lock_bh(&ab->base_lock);
+		if (!test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags))
+			queue_work(ab->workqueue_aux, &ab->reset_work);
+		spin_unlock_bh(&ab->base_lock);
 		break;
 	default:
 		break;
@@ -2765,6 +2884,7 @@ void ath11k_core_free(struct ath11k_base *ab)
 {
 	destroy_workqueue(ab->workqueue_aux);
 	destroy_workqueue(ab->workqueue);
+	wakeup_source_unregister(ab->recovery_ws);
 
 	kfree(ab);
 }
@@ -2809,6 +2929,7 @@ struct ath11k_base *ath11k_core_alloc(struct device *dev, size_t priv_size,
 	init_completion(&ab->htc_suspend);
 	init_completion(&ab->wow.wakeup_completed);
 	init_completion(&ab->restart_completed);
+	ab->recovery_ws = wakeup_source_register(dev, "ath11k_recovery");
 
 	ab->dev = dev;
 	ab->hif.bus = bus;

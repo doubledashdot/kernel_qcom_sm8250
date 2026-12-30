@@ -8,6 +8,9 @@
 
 #include "pci.h"
 
+#define ATH11K_MHI_PM_TIMEOUT_MS		1000
+#define ATH11K_MHI_LOST_TIMEOUT_MS		200
+
 #define PCIE_TXVECDB				0x360
 #define PCIE_TXVECSTATUS			0x368
 #define PCIE_RXVECDB				0x394
