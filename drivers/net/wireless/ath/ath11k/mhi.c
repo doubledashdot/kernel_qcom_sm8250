@@ -394,7 +394,11 @@ int ath11k_mhi_register(struct ath11k_pci *ab_pci)
 		break;
 	case ATH11K_HW_QCA6390_HW20:
 		/* PERST# during PCIe L2 clears MHISTATUS on the r8q. */
-		mhi_ctrl->m3_status_lost = of_machine_is_compatible("samsung,r8q");
+		if (of_machine_is_compatible("samsung,r8q")) {
+			mhi_ctrl->m3_status_lost = true;
+			/* The default is meant for booting the firmware. */
+			mhi_ctrl->pm_timeout_ms = ATH11K_MHI_PM_TIMEOUT_MS;
+		}
 		fallthrough;
 	case ATH11K_HW_WCN6855_HW20:
 	case ATH11K_HW_WCN6855_HW21:
@@ -464,7 +468,8 @@ void ath11k_mhi_stop(struct ath11k_pci *ab_pci, bool is_suspend)
 	if (is_suspend)
 		mhi_power_down_keep_dev(ab_pci->mhi_ctrl, true);
 	else
-		mhi_power_down(ab_pci->mhi_ctrl, true);
+		mhi_power_down(ab_pci->mhi_ctrl,
+			       !test_bit(ATH11K_FLAG_FW_LOST, &ab_pci->ab->dev_flags));
 
 	mhi_unprepare_after_power_down(ab_pci->mhi_ctrl);
 }
@@ -487,6 +492,11 @@ int ath11k_mhi_resume(struct ath11k_pci *ab_pci)
 {
 	struct ath11k_base *ab = ab_pci->ab;
 	int ret;
+
+	if (!pci_device_is_present(ab_pci->pdev)) {
+		ath11k_warn(ab, "PCI link is down after resume\n");
+		return -ENODEV;
+	}
 
 	/* Do force MHI resume as some devices like QCA6390, WCN6855
 	 * are not in M3 state but they are functional. So just ignore

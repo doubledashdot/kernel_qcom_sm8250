@@ -524,6 +524,7 @@ static int ath11k_pci_config_msi_data(struct ath11k_pci *ab_pci)
 static int ath11k_pci_claim(struct ath11k_pci *ab_pci, struct pci_dev *pdev)
 {
 	struct ath11k_base *ab = ab_pci->ab;
+	struct pci_dev *port;
 	u16 device_id;
 	int ret = 0;
 
@@ -583,6 +584,17 @@ static int ath11k_pci_claim(struct ath11k_pci *ab_pci, struct pci_dev *pdev)
 
 	ab->mem_ce = ab->mem;
 
+	/* Keep a known good state for when the firmware is lost in suspend */
+	pci_save_state(pdev);
+	ab_pci->pci_state = pci_store_saved_state(pdev);
+	pci_load_saved_state(pdev, NULL);
+
+	port = pcie_find_root_port(pdev);
+	if (port && port == pci_upstream_bridge(pdev)) {
+		pci_save_state(port);
+		ab_pci->port_state = pci_store_saved_state(port);
+	}
+
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "pci_mem 0x%p\n", ab->mem);
 	return 0;
 
@@ -599,6 +611,8 @@ static void ath11k_pci_free_region(struct ath11k_pci *ab_pci)
 	struct ath11k_base *ab = ab_pci->ab;
 	struct pci_dev *pci_dev = ab_pci->pdev;
 
+	kfree(ab_pci->port_state);
+	kfree(ab_pci->pci_state);
 	pci_iounmap(pci_dev, ab->mem);
 	ab->mem = NULL;
 	pci_release_region(pci_dev, ATH11K_PCI_BAR_NUM);
@@ -815,10 +829,96 @@ static void ath11k_pci_coredump_download(struct ath11k_base *ab)
 }
 #endif
 
+/* MHI clients still close or reopen their channels on a lost firmware. Do not
+ * wait long for an answer. The next power up restores the timeout.
+ */
+static void ath11k_pci_limit_mhi_timeout(struct ath11k_base *ab)
+{
+	if (test_bit(ATH11K_FLAG_FW_LOST, &ab->dev_flags))
+		ath11k_pci_priv(ab)->mhi_ctrl->timeout_ms = ATH11K_MHI_LOST_TIMEOUT_MS;
+}
+
+/* Bring the link and the root port back after a system suspend. The PCI core
+ * may have reset the port on its own and left it unconfigured.
+ */
+static int ath11k_pci_recover_port(struct ath11k_pci *ab_pci)
+{
+	struct pci_dev *pdev = ab_pci->pdev;
+	struct pci_dev *port = pcie_find_root_port(pdev);
+	struct pci_host_bridge *host;
+	int ret = 0;
+
+	if (!ab_pci->port_state)
+		return 0;
+
+	/* The PCI core holds the lock while it resets the port */
+	if (!pci_dev_trylock(port))
+		return -EAGAIN;
+
+	/* Resetting a port with the link up would raise a fatal error.
+	 * pci_bridge_secondary_bus_reset() would wait for a missing chip for
+	 * more than a minute.
+	 */
+	host = pci_find_host_bridge(port->bus);
+	if (!pci_device_is_present(pdev) && host->reset_root_port) {
+		ret = host->reset_root_port(host, port);
+
+		/* The chip needs up to 100 ms after the link is up */
+		msleep(100);
+	}
+
+	if (!ret)
+		ret = pci_load_saved_state(port, ab_pci->port_state);
+	if (!ret)
+		pci_restore_state(port);
+
+	pci_dev_unlock(port);
+
+	return ret;
+}
+
+static int ath11k_pci_recover(struct ath11k_base *ab)
+{
+	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+	struct pci_dev *pdev = ab_pci->pdev;
+	int ret;
+
+	ret = ath11k_pci_recover_port(ab_pci);
+	if (ret)
+		return ret;
+
+	if (!pci_device_is_present(pdev))
+		return -ENODEV;
+
+	ath11k_pci_limit_mhi_timeout(ab);
+
+	/* A link down event leaves the channel frozen, as there is no error
+	 * handler. The MSI address would not be restored then.
+	 */
+	pdev->error_state = pci_channel_io_normal;
+
+	ret = pci_set_power_state(pdev, PCI_D0);
+	if (ret)
+		return ret;
+
+	/* The PCI core may have saved the state of an inaccessible device */
+	ret = pci_load_saved_state(pdev, ab_pci->pci_state);
+	if (ret)
+		return ret;
+
+	pci_restore_state(pdev);
+
+	return 0;
+}
+
 static int ath11k_pci_power_up(struct ath11k_base *ab)
 {
 	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
 	int ret;
+
+	if (test_bit(ATH11K_FLAG_FW_LOST, &ab->dev_flags) &&
+	    !pci_device_is_present(ab_pci->pdev))
+		return -ENODEV;
 
 	ab_pci->register_window = 0;
 	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, &ab->dev_flags);
@@ -921,6 +1021,7 @@ static const struct ath11k_hif_ops ath11k_pci_hif_ops = {
 #ifdef CONFIG_DEV_COREDUMP
 	.coredump_download = ath11k_pci_coredump_download,
 #endif
+	.recover = ath11k_pci_recover,
 };
 
 static void ath11k_pci_read_hw_version(struct ath11k_base *ab, u32 *major, u32 *minor)
@@ -1238,6 +1339,8 @@ static __maybe_unused int ath11k_pci_pm_suspend(struct device *dev)
 	ret = ath11k_core_suspend(ab);
 	if (ret)
 		ath11k_warn(ab, "failed to suspend core: %d\n", ret);
+
+	ath11k_pci_limit_mhi_timeout(ab);
 
 	return 0;
 }

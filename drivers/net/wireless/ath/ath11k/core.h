@@ -70,6 +70,8 @@ extern bool ath11k_ftm_mode;
 #define ATH11K_RESET_FAIL_TIMEOUT_HZ (20 * HZ)
 #define ATH11K_RECONFIGURE_TIMEOUT_HZ (10 * HZ)
 #define ATH11K_RECOVER_START_TIMEOUT_HZ (20 * HZ)
+#define ATH11K_RECOVERY_AWAKE_MS 10000
+#define ATH11K_RECOVERY_LINK_TRIES 3
 
 enum ath11k_supported_bw {
 	ATH11K_BW_20	= 0,
@@ -289,6 +291,7 @@ enum ath11k_dev_flags {
 	ATH11K_FLAG_MULTI_MSI_VECTORS,
 	ATH11K_FLAG_FTM_SEGMENTED,
 	ATH11K_FLAG_RESUME_FAILED,
+	ATH11K_FLAG_FW_LOST,
 };
 
 enum ath11k_monitor_flags {
@@ -1080,6 +1083,7 @@ struct ath11k_base {
 	} fw;
 
 	struct completion restart_completed;
+	struct wakeup_source *recovery_ws;
 
 #ifdef CONFIG_NL80211_TESTMODE
 	struct {
@@ -1372,5 +1376,6 @@ static inline const char *ath11k_bus_str(enum ath11k_bus bus)
 }
 
 void ath11k_core_pm_notifier_unregister(struct ath11k_base *ab);
+void ath11k_core_fw_lost(struct ath11k_base *ab);
 
 #endif /* _CORE_H_ */
