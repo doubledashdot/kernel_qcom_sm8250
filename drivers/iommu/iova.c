@@ -173,7 +173,8 @@ static int __alloc_and_insert_iova_range(struct iova_domain *iovad,
 	unsigned long high_pfn = limit_pfn, low_pfn = iovad->start_pfn;
 
 	if (size_aligned)
-		align_mask <<= fls_long(size - 1);
+		align_mask <<= min_t(unsigned long, fls_long(size - 1),
+				     CONFIG_IOMMU_IOVA_ALIGNMENT);
 
 	/* Walk the tree backwards */
 	spin_lock_irqsave(&iovad->iova_rbtree_lock, flags);
@@ -246,7 +247,7 @@ static void free_iova_mem(struct iova *iova)
  * This function allocates an iova in the range iovad->start_pfn to limit_pfn,
  * searching top-down from limit_pfn to iovad->start_pfn. If the size_aligned
  * flag is set then the allocated address iova->pfn_lo will be naturally
- * aligned on roundup_power_of_two(size).
+ * aligned on roundup_power_of_two(size), up to CONFIG_IOMMU_IOVA_ALIGNMENT.
  */
 struct iova *
 alloc_iova(struct iova_domain *iovad, unsigned long size,
