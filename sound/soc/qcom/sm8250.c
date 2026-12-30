@@ -19,6 +19,10 @@
 
 #define MI2S_BCLK_RATE		1536000
 
+/* SLIMbus channels of the Bluetooth chip, the same ones downstream uses */
+#define BT_SLIM_RX_CH		157
+#define BT_SLIM_TX_CH		159
+
 struct sm8250_snd_data {
 	bool stream_prepared[AFE_PORT_MAX];
 	struct snd_soc_card *card;
@@ -77,6 +81,15 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct qcom_snd_tdm_slot_cfg cpu_cfg;
 	struct qcom_snd_tdm_slot_cfg codec_cfg;
 	int ret;
+
+	if (snd_soc_rtd_to_cpu(rtd, 0)->id == SLIMBUS_7_RX ||
+	    snd_soc_rtd_to_cpu(rtd, 0)->id == SLIMBUS_7_TX) {
+		rate->min = rate->max = q6afe_get_bt_sco_rate();
+		channels->min = channels->max = 1;
+		snd_mask_none(fmt);
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+		return 0;
+	}
 
 	rate->min = rate->max = 48000;
 	if (snd_soc_rtd_to_cpu(rtd, 0)->id != VA_CODEC_DMA_TX_0)
@@ -309,6 +322,24 @@ static int sm8250_tdm_hw_params(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static int sm8250_bt_slim_hw_params(struct snd_soc_pcm_runtime *rtd, int stream)
+{
+	unsigned int rx_ch = BT_SLIM_RX_CH, tx_ch = BT_SLIM_TX_CH;
+	struct snd_soc_dai *dai;
+	int i, ret;
+
+	for_each_rtd_dais(rtd, i, dai) {
+		if (stream == SNDRV_PCM_STREAM_PLAYBACK)
+			ret = snd_soc_dai_set_channel_map(dai, 0, NULL, 1, &rx_ch);
+		else
+			ret = snd_soc_dai_set_channel_map(dai, 1, &tx_ch, 0, NULL);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
@@ -330,6 +361,9 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 	switch (cpu_dai->id) {
 	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
 		return sm8250_tdm_hw_params(substream, params);
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
+		return sm8250_bt_slim_hw_params(rtd, substream->stream);
 	default:
 		return 0;
 	}
