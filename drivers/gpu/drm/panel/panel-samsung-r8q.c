@@ -39,6 +39,7 @@
 #include <drm/drm_probe_helper.h>
 
 #define R8Q_HBM_TIMEOUT_MS	3000
+#define R8Q_DISPLAY_ON_TRIES	3
 #define S6E3FC3_MAX_BRIGHTNESS	1023
 
 enum r8q_panel_variant {
@@ -75,6 +76,8 @@ struct s6e3fc3 {
 	struct drm_connector *connector;
 	unsigned int refresh_rate;
 	struct mutex bl_lock;
+	struct delayed_work display_on;
+	ktime_t display_on_time;
 	struct delayed_work hbm_timeout;
 	bool hbm;
 	bool hbm_registered;
@@ -110,16 +113,14 @@ static const u8 s6e3fc3_vendor_pps[] = {
 };
 static_assert(sizeof(s6e3fc3_vendor_pps) == sizeof(struct drm_dsc_picture_parameter_set));
 
-static void panel_r8q_reset(struct s6e3fc3 *ctx)
+/*
+ * The panel needs this long after its init commands before it may show a
+ * picture. It accepts frames in the meantime, so only note the time here and
+ * let the display on command wait for it.
+ */
+static void panel_r8q_set_display_on_time(struct s6e3fc3 *ctx, unsigned int delay_ms)
 {
-	/*
-	 * S6E3FC3: <0 10>, <1 10>
-	 * EA8079B / EA8076A: <0 10>, <1 15>
-	 */
-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	usleep_range(10000, 11000);
-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	usleep_range(15000, 16000);
+	ctx->display_on_time = ktime_add_ms(ktime_get(), delay_ms);
 }
 
 static void panel_r8q_read_id(struct s6e3fc3 *ctx)
@@ -281,7 +282,7 @@ static int s6e3fc3_on(struct s6e3fc3 *ctx)
 	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
 	s6e3fc3_key_lvl2_off(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 90);
+	panel_r8q_set_display_on_time(ctx, 90);
 
 	return dsi_ctx.accum_err;
 }
@@ -384,7 +385,7 @@ static int ea8079b_on(struct s6e3fc3 *ctx)
 	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x03);
 	s6e3fc3_key_lvl2_off(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 110);
+	panel_r8q_set_display_on_time(ctx, 110);
 
 	return dsi_ctx.accum_err;
 }
@@ -458,7 +459,7 @@ static int ea8076a_on(struct s6e3fc3 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb7, 0x01, 0x53, 0x28, 0x4d, 0x00, 0x96);
 	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, bl_cmd, sizeof(bl_cmd));
 	s6e3fc3_key_lvl2_off(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 110);
+	panel_r8q_set_display_on_time(ctx, 110);
 
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
@@ -471,14 +472,20 @@ static int panel_r8q_prepare(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
 
+	/*
+	 * Reset has to be low for 10 ms with the supply on, then high for
+	 * 10 ms (S6E3FC3) or 15 ms (EA8079B, EA8076A).
+	 */
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	ret = regulator_enable(ctx->vdd3);
 	if (ret < 0) {
 		dev_err(dev, "failed to enable vdd3: %d\n", ret);
 		return ret;
 	}
 	usleep_range(10000, 11000);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+	usleep_range(15000, 16000);
 
-	panel_r8q_reset(ctx);
 	panel_r8q_read_id(ctx);
 	ctx->refresh_rate = ctx->desc->has_dsc ?
 		panel_r8q_get_refresh_rate(ctx) : 60;
@@ -505,12 +512,10 @@ static int panel_r8q_prepare(struct drm_panel *panel)
 	return 0;
 }
 
-static int panel_r8q_enable(struct drm_panel *panel)
+static int panel_r8q_send_display_on(struct s6e3fc3 *ctx)
 {
-	struct s6e3fc3 *ctx = to_panel_r8q(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	guard(mutex)(&ctx->bl_lock);
 	if (ctx->variant == R8Q_PANEL_S6E3FC3) {
 		/* samsung,display_on_tx_cmds_revA */
 		s6e3fc3_key_lvl1_on(&dsi_ctx);
@@ -520,14 +525,52 @@ static int panel_r8q_enable(struct drm_panel *panel)
 		mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	}
 
-	ctx->enabled = !dsi_ctx.accum_err;
 	return dsi_ctx.accum_err;
+}
+
+static void panel_r8q_display_on(struct work_struct *work)
+{
+	struct s6e3fc3 *ctx = container_of(to_delayed_work(work), struct s6e3fc3, display_on);
+	s64 left_us = ktime_us_delta(ctx->display_on_time, ktime_get());
+	int ret, i;
+
+	/* The timer is not exact, and flushing the work skips it. */
+	if (left_us > 0)
+		fsleep(left_us);
+
+	guard(mutex)(&ctx->bl_lock);
+	if (!ctx->enabled)
+		return;
+
+	for (i = 0; i < R8Q_DISPLAY_ON_TRIES; i++) {
+		ret = panel_r8q_send_display_on(ctx);
+		if (!ret)
+			return;
+		usleep_range(17000, 18000);
+	}
+	dev_err(&ctx->dsi->dev, "failed to turn the display on: %d\n", ret);
+}
+
+/* The first frame is sent after this, while the panel gets ready to show it. */
+static int panel_r8q_enable(struct drm_panel *panel)
+{
+	struct s6e3fc3 *ctx = to_panel_r8q(panel);
+	s64 left_ms = ktime_ms_delta(ctx->display_on_time, ktime_get());
+
+	guard(mutex)(&ctx->bl_lock);
+	ctx->enabled = true;
+	queue_delayed_work(system_highpri_wq, &ctx->display_on,
+			   msecs_to_jiffies(max(left_ms, 0)));
+
+	return 0;
 }
 
 static int panel_r8q_disable(struct drm_panel *panel)
 {
 	struct s6e3fc3 *ctx = to_panel_r8q(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	cancel_delayed_work_sync(&ctx->display_on);
 
 	guard(mutex)(&ctx->bl_lock);
 	ctx->enabled = false;
@@ -801,6 +844,10 @@ static ssize_t local_hbm_mode_store(struct device *dev, struct device_attribute 
 	if (ret)
 		return ret;
 
+	/* The sensor needs light, so wait until the display is on. */
+	if (enable)
+		flush_delayed_work(&ctx->display_on);
+
 	guard(mutex)(&ctx->bl_lock);
 	if (!enable) {
 		if (!ctx->hbm)
@@ -925,6 +972,7 @@ static int panel_r8q_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->bl), "failed to register backlight\n");
 	ctx->panel.backlight = ctx->bl;
 
+	INIT_DELAYED_WORK(&ctx->display_on, panel_r8q_display_on);
 	INIT_DELAYED_WORK(&ctx->hbm_timeout, panel_r8q_hbm_timeout);
 
 	if (ctx->desc->has_dsc) {
@@ -969,6 +1017,7 @@ static void panel_r8q_remove(struct mipi_dsi_device *dsi)
 		ctx->hbm = false;
 		ctx->enabled = false;
 	}
+	cancel_delayed_work_sync(&ctx->display_on);
 	cancel_delayed_work_sync(&ctx->hbm_timeout);
 
 	ret = mipi_dsi_detach(dsi);
