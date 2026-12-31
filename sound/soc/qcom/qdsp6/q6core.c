@@ -23,6 +23,29 @@
 #define AVCS_CMD_GET_FWK_VERSION	0x001292c
 #define AVCS_CMDRSP_GET_FWK_VERSION	0x001292d
 
+#define AVCS_CMD_REGISTER_TOPOLOGIES		0x00012923
+#define AVCS_CMD_SHARED_MEM_MAP_REGIONS		0x00012924
+#define AVCS_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00012925
+#define AVCS_CMD_SHARED_MEM_UNMAP_REGIONS	0x00012926
+#define AVCS_MEMORY_MAP_SHMEM8_4K_POOL		3
+#define AVCS_CMD_TIMEOUT_MS			1000
+
+struct avcs_cmd_shared_mem_map_regions {
+	__le16 mem_pool_id;
+	__le16 num_regions;
+	__le32 property_flag;
+	__le32 shm_addr_lsw;
+	__le32 shm_addr_msw;
+	__le32 mem_size_bytes;
+} __packed;
+
+struct avcs_cmd_register_topologies {
+	__le32 payload_addr_lsw;
+	__le32 payload_addr_msw;
+	__le32 mem_map_handle;
+	__le32 payload_size;
+} __packed;
+
 struct avcs_svc_info {
 	uint32_t service_id;
 	uint32_t version;
@@ -63,6 +86,8 @@ struct q6core {
 	bool get_state_supported;
 	bool get_version_supported;
 	bool is_version_requested;
+	uint32_t mem_map_handle;
+	uint32_t cmd_status;
 };
 
 static struct q6core *g_core;
@@ -93,9 +118,19 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 				core->get_state_supported = false;
 			core->resp_received = true;
 			break;
+		case AVCS_CMD_REGISTER_TOPOLOGIES:
+		case AVCS_CMD_SHARED_MEM_MAP_REGIONS:
+		case AVCS_CMD_SHARED_MEM_UNMAP_REGIONS:
+			core->cmd_status = result->status;
+			core->resp_received = true;
+			break;
 		}
 		break;
 	}
+	case AVCS_CMDRSP_SHARED_MEM_MAP_REGIONS:
+		core->mem_map_handle = *(const uint32_t *)data->payload;
+		core->resp_received = true;
+		break;
 	case AVCS_CMDRSP_GET_FWK_VERSION: {
 		struct avcs_cmdrsp_get_fwk_version *fwk;
 
@@ -147,6 +182,94 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 
 	return 0;
 }
+
+/* Called with the lock held */
+static int q6core_send_cmd(struct q6core *core, uint32_t opcode,
+			   const void *payload, size_t size)
+{
+	void *p __free(kfree) = kzalloc(APR_HDR_SIZE + size, GFP_KERNEL);
+	struct apr_pkt *pkt = p;
+	int rc;
+
+	if (!p)
+		return -ENOMEM;
+
+	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					   APR_HDR_LEN(APR_HDR_SIZE),
+					   APR_PKT_VER);
+	pkt->hdr.pkt_size = APR_HDR_SIZE + size;
+	pkt->hdr.opcode = opcode;
+	memcpy(p + APR_HDR_SIZE, payload, size);
+
+	core->resp_received = false;
+	core->cmd_status = 0;
+
+	rc = apr_send_pkt(core->adev, pkt);
+	if (rc < 0)
+		return rc;
+
+	if (!wait_event_timeout(core->wait, core->resp_received,
+				msecs_to_jiffies(AVCS_CMD_TIMEOUT_MS)))
+		return -ETIMEDOUT;
+
+	core->resp_received = false;
+
+	if (core->cmd_status) {
+		dev_err(&core->adev->dev, "cmd = 0x%x return error = 0x%x\n",
+			opcode, core->cmd_status);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/**
+ * q6core_register_topologies() - Make custom topologies known to the DSP
+ *
+ * @phys: Address of the table of topologies, as the DSP sees it.
+ * @size: Size of the table.
+ * @map_size: Size of the memory that holds the table, a multiple of 4K.
+ *
+ * The memory can be freed on return.
+ *
+ * Return: Will be an negative on error or a zero on success.
+ */
+int q6core_register_topologies(phys_addr_t phys, size_t size, size_t map_size)
+{
+	struct avcs_cmd_shared_mem_map_regions map = {
+		.mem_pool_id = cpu_to_le16(AVCS_MEMORY_MAP_SHMEM8_4K_POOL),
+		.num_regions = cpu_to_le16(1),
+		.shm_addr_lsw = cpu_to_le32(lower_32_bits(phys)),
+		.shm_addr_msw = cpu_to_le32(upper_32_bits(phys)),
+		.mem_size_bytes = cpu_to_le32(map_size),
+	};
+	struct avcs_cmd_register_topologies reg = {
+		.payload_addr_lsw = map.shm_addr_lsw,
+		.payload_addr_msw = map.shm_addr_msw,
+		.payload_size = cpu_to_le32(size),
+	};
+	int ret, unmap_ret;
+
+	if (!g_core)
+		return -ENODEV;
+
+	guard(mutex)(&g_core->lock);
+
+	ret = q6core_send_cmd(g_core, AVCS_CMD_SHARED_MEM_MAP_REGIONS, &map,
+			      sizeof(map));
+	if (ret)
+		return ret;
+
+	reg.mem_map_handle = cpu_to_le32(g_core->mem_map_handle);
+	ret = q6core_send_cmd(g_core, AVCS_CMD_REGISTER_TOPOLOGIES, &reg,
+			      sizeof(reg));
+	unmap_ret = q6core_send_cmd(g_core, AVCS_CMD_SHARED_MEM_UNMAP_REGIONS,
+				    &reg.mem_map_handle,
+				    sizeof(reg.mem_map_handle));
+
+	return ret ?: unmap_ret;
+}
+EXPORT_SYMBOL_GPL(q6core_register_topologies);
 
 static int q6core_get_fwk_versions(struct q6core *core)
 {

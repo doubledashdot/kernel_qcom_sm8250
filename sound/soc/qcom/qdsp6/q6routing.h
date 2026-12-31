@@ -2,8 +2,13 @@
 #ifndef _Q6_PCM_ROUTING_H
 #define _Q6_PCM_ROUTING_H
 
+#include <linux/types.h>
+
+struct device;
+
 int q6routing_stream_open(int fedai_id, int perf_mode,
 			   int stream_id, int stream_type);
+void q6routing_load_tuning(struct device *dma_dev, s64 sid);
 void q6routing_stream_close(int fedai_id, int stream_type);
 
 #endif /*_Q6_PCM_ROUTING_H */
