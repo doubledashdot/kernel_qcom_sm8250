@@ -298,6 +298,14 @@
 						   RPMH_REGULATOR_MODE_HPM>;
 		};
 
+		/* Digital mic bias (main mic / DMIC0/1 on VA macro) */
+		vreg_l7a_1p8: ldo7 {
+			regulator-name = "vreg_l7a_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
 		vreg_l9a_1p2: ldo9 {
 			regulator-name = "vreg_l9a_1p2";
 			regulator-min-microvolt = <1200000>;
