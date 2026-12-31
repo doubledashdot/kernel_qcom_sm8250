@@ -85,6 +85,11 @@
 #define CC_INT_USED		(CC_INT_CCPINSTAT | CC_INT_CCISTAT | \
 				 CC_INT_CCSTAT)
 
+/* STATUS1 */
+#define STATUS1_VBADC		GENMASK(7, 4)
+#define VBADC_7V5_TO_8V5	5
+#define VBADC_9V5_TO_10V5	7
+
 /* CC_STATUS0 */
 #define CC_STATUS0_CCPINSTAT	GENMASK(7, 6)
 #define CC_STATUS0_CCISTAT	GENMASK(5, 4)
@@ -139,12 +144,14 @@
 				 VDM_INT_DISCOVER_MODES | VDM_INT_ENTER_MODE)
 
 /* Opcodes */
+#define OPCODE_BC_CTRL2_W	0x04
 #define OPCODE_CTRL1_R		0x05
 #define OPCODE_CTRL1_W		0x06
 #define OPCODE_CCCTRL1_R	0x0b
 #define OPCODE_CCCTRL1_W	0x0c
 #define OPCODE_CCCTRL2_W	0x0e
-#define OPCODE_AFC_HV_W		0x20
+#define OPCODE_AFC_SET		0x21
+#define OPCODE_QC_SET		0x22
 #define OPCODE_CURRENT_SRCCAP	0x30
 #define OPCODE_SRCCAP_REQUEST	0x32
 #define OPCODE_SWAP_REQUEST	0x37
@@ -178,6 +185,17 @@
 				 FIELD_PREP(CTRL1_COMP2SW, CTRL1_SW_USB))
 
 #define USBC_CMD_TIMEOUT_MS	1500
+
+/* 9 V from USB-A chargers: Samsung AFC, or else Qualcomm Quick Charge 2.0 */
+#define HV_AFC_9V		0x46
+#define HV_QC_9V		0x09
+#define HV_RESULT_OK		0
+#define HV_RESULT_NOT_AFC	4	/* no answer to the AFC master ping */
+#define HV_TRIES		4
+#define HV_DELAY_MS		500	/* the chip looks for HVDCP first */
+#define HV_NEGOTIATE_UA		1000000
+#define HV_INPUT_UA		1650000
+#define BC_CTRL2_DPDN_RESET	0x13	/* D+ to ground, D- open: back to 5 V */
 
 #define CHGTYP_NONE		0
 #define CHGTYP_SDP		1
@@ -224,6 +242,7 @@ struct max77705_usbc {
 	struct delayed_work host_poll_work;
 	struct delayed_work pr_swap_work;
 	struct delayed_work dp_hpd_work;
+	struct delayed_work hv_work;
 	spinlock_t vdm_lock;
 	u8 pending_pd;
 	u8 pending_vdm;
@@ -262,7 +281,8 @@ struct max77705_usbc {
 	bool pd_active;
 	u8 srccap_tries;
 	u8 force_dp_pin;
-	bool afc_tried;
+	bool hv_tried;
+	bool hv_active;			/* a USB-A charger supplies 9 V */
 	bool disconnect_seen;
 	u8 prev_cc_stat;
 	u8 prev_cc_pin;
@@ -605,7 +625,7 @@ static void max77705_usbc_set_input_limit(struct max77705_usbc *usbc, int ua)
 	struct power_supply *psy;
 	int cc_ua, ret;
 
-	cc_ua = (usbc->pd_mv >= 8500 || usbc->afc_tried) ? 3000000 :
+	cc_ua = (usbc->pd_mv >= 8500 || usbc->hv_active) ? 3000000 :
 		(ua >= 1500000) ? min((ua * 3) / 2, 3000000) : 1000000;
 	if (ua == usbc->ilim_ua && cc_ua == usbc->cc_lim_ua)
 		return;
@@ -685,6 +705,7 @@ static void max77705_usbc_reset_attach_state(struct max77705_usbc *usbc)
 	cancel_delayed_work(&usbc->pr_swap_work);
 	cancel_delayed_work(&usbc->host_poll_work);
 	cancel_delayed_work(&usbc->dp_hpd_work);
+	cancel_delayed_work(&usbc->hv_work);
 
 	spin_lock_irqsave(&usbc->vdm_lock, flags);
 	usbc->pending_pd = 0;
@@ -707,7 +728,8 @@ static void max77705_usbc_reset_attach_state(struct max77705_usbc *usbc)
 	usbc->srccap_tries = 0;
 	usbc->force_dp_pin = 0;
 	usbc->pd_active_jiffies = 0;
-	usbc->afc_tried = false;
+	usbc->hv_tried = false;
+	usbc->hv_active = false;
 	usbc->pd_mv = 0;
 	usbc->pd_ua = 0;
 	usbc->cc0_status = 0;
@@ -733,24 +755,84 @@ static void max77705_usbc_apply_input_limit(struct max77705_usbc *usbc,
 
 	if ((bc & BC_STATUS_VBUSDET) && chgtyp != CHGTYP_SDP)
 		ua = max(ua, max77705_usbc_cc_ua(cc0));
-	/* AFC is for USB-A chargers, their cables advertise the default current */
-	if ((bc & BC_STATUS_VBUSDET) && cc_stat == CCSTAT_DFP &&
-	    FIELD_GET(CC_STATUS0_CCISTAT, cc0) == CCISTAT_500MA &&
-	    chgtyp == CHGTYP_DCP && !usbc->pd_active &&
-	    !usbc->afc_tried) {
-		u8 hv = 0x46; /* 9V AFC */
-		u8 afc_res[2] = {};
-
-		usbc->afc_tried = true;
-		if (!max77705_usbc_cmd(usbc, OPCODE_AFC_HV_W, &hv, 1,
-				       afc_res, sizeof(afc_res)))
-			dev_info(usbc->dev, "AFC 9V request -> %02x %02x\n",
-				 afc_res[0], afc_res[1]);
-		ua = max(ua, 1670000);
+	if (!(bc & BC_STATUS_VBUSDET)) {
+		cancel_delayed_work(&usbc->hv_work);
+		usbc->hv_tried = false;
+		usbc->hv_active = false;
+	} else if (cc_stat == CCSTAT_DFP &&
+		   FIELD_GET(CC_STATUS0_CCISTAT, cc0) == CCISTAT_500MA &&
+		   chgtyp == CHGTYP_DCP && !usbc->pd_active &&
+		   !usbc->hv_tried) {
+		/* The cable of a USB-A charger advertises the default current */
+		usbc->hv_tried = true;
+		queue_delayed_work(usbc->wq, &usbc->hv_work,
+				   msecs_to_jiffies(HV_DELAY_MS));
 	}
+	if (usbc->hv_active)
+		ua = HV_INPUT_UA;
 	if (usbc->pd_active && usbc->pd_ua > 0)
 		ua = usbc->pd_ua;
 	max77705_usbc_set_input_limit(usbc, ua);
+}
+
+/* Ask a USB-A charger for 9 V. The input limit goes up only once it is there. */
+static void max77705_usbc_hv_work(struct work_struct *work)
+{
+	struct max77705_usbc *usbc =
+		container_of(work, struct max77705_usbc, hv_work.work);
+	u8 opcode = OPCODE_AFC_SET, request = HV_AFC_9V;
+	unsigned int bc = 0, cc0 = 0, st1 = 0;
+	u8 vbadc = 0;
+	int i, ret;
+
+	mutex_lock(&usbc->state_lock);
+	if (usbc->pd_active)
+		goto out_unlock;
+
+	max77705_usbc_set_input_limit(usbc, HV_NEGOTIATE_UA);
+
+	for (i = 0; i < HV_TRIES; i++) {
+		u8 res[2] = {};
+
+		if (regmap_read(usbc->regmap, USBC_REG_BC_STATUS, &bc) ||
+		    !(bc & BC_STATUS_VBUSDET) ||
+		    FIELD_GET(BC_STATUS_CHGTYP, bc) != CHGTYP_DCP)
+			break;
+
+		ret = max77705_usbc_cmd(usbc, opcode, &request, 1, res,
+					sizeof(res));
+		if (ret)
+			continue;
+
+		/* The voltage in the reply can be 0 although VBUS is there */
+		regmap_read(usbc->regmap, USBC_REG_STATUS1, &st1);
+		vbadc = res[1] ?: FIELD_GET(STATUS1_VBADC, st1);
+		dev_info(usbc->dev, "%s 9 V request: result %u, VBUS code %u\n",
+			 opcode == OPCODE_AFC_SET ? "AFC" : "QC", res[0], vbadc);
+
+		if (res[0] == HV_RESULT_OK) {
+			usbc->hv_active = vbadc >= VBADC_7V5_TO_8V5 &&
+					  vbadc <= VBADC_9V5_TO_10V5;
+			break;
+		}
+		if (opcode == OPCODE_AFC_SET && res[0] == HV_RESULT_NOT_AFC) {
+			opcode = OPCODE_QC_SET;
+			request = HV_QC_9V;
+		}
+	}
+
+	if (!usbc->hv_active && vbadc >= VBADC_7V5_TO_8V5) {
+		u8 reset = BC_CTRL2_DPDN_RESET;
+
+		max77705_usbc_cmd(usbc, OPCODE_BC_CTRL2_W, &reset, 1, NULL, 0);
+	}
+
+	if (!regmap_read(usbc->regmap, USBC_REG_BC_STATUS, &bc) &&
+	    !regmap_read(usbc->regmap, USBC_REG_CC_STATUS0, &cc0))
+		max77705_usbc_apply_input_limit(usbc, bc, cc0,
+						FIELD_GET(CC_STATUS0_CCSTAT, cc0));
+out_unlock:
+	mutex_unlock(&usbc->state_lock);
 }
 
 static bool max77705_usbc_is_host_sdp(unsigned int bc)
@@ -1578,6 +1660,7 @@ static void max77705_usbc_cancel_work(void *data)
 {
 	struct max77705_usbc *usbc = data;
 
+	cancel_delayed_work_sync(&usbc->hv_work);
 	cancel_delayed_work_sync(&usbc->dp_hpd_work);
 	cancel_delayed_work_sync(&usbc->pr_swap_work);
 	cancel_delayed_work_sync(&usbc->host_poll_work);
@@ -1616,6 +1699,7 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	INIT_DELAYED_WORK(&usbc->host_poll_work, max77705_usbc_host_poll_work);
 	INIT_DELAYED_WORK(&usbc->pr_swap_work, max77705_usbc_pr_swap_work);
 	INIT_DELAYED_WORK(&usbc->dp_hpd_work, max77705_usbc_dp_hpd_work);
+	INIT_DELAYED_WORK(&usbc->hv_work, max77705_usbc_hv_work);
 	i2c_set_clientdata(client, usbc);
 
 	/* Registered before the IRQ, so it runs after the IRQ is freed. */
@@ -1822,6 +1906,7 @@ static void max77705_usbc_shutdown(struct i2c_client *client)
 	regmap_write(usbc->regmap, USBC_REG_PD_INT_M, 0xff);
 	regmap_write(usbc->regmap, USBC_REG_VDM_INT_M, 0xff);
 
+	cancel_delayed_work_sync(&usbc->hv_work);
 	cancel_delayed_work_sync(&usbc->dp_hpd_work);
 	cancel_delayed_work_sync(&usbc->pr_swap_work);
 	cancel_delayed_work_sync(&usbc->host_poll_work);
