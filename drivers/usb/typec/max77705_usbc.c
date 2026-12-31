@@ -696,7 +696,7 @@ static void max77705_usbc_update_source(struct max77705_usbc *usbc, u8 cc_stat,
 
 static int max77705_usbc_enable_altmode(struct max77705_usbc *usbc, u8 mode);
 static int max77705_usbc_vdm_send_discover_id(struct max77705_usbc *usbc);
-static void max77705_usbc_check_srccap(struct max77705_usbc *usbc);
+static void max77705_usbc_check_srccap(struct max77705_usbc *usbc, bool polled);
 
 static void max77705_usbc_reset_attach_state(struct max77705_usbc *usbc)
 {
@@ -1070,7 +1070,7 @@ static void max77705_usbc_host_poll_work(struct work_struct *work)
 	    !regmap_read(usbc->regmap, USBC_REG_BC_STATUS, &bc) &&
 	    (bc & BC_STATUS_VBUSDET) && (pd1 & BIT(6))) {
 		usbc->srccap_tries++;
-		max77705_usbc_check_srccap(usbc);
+		max77705_usbc_check_srccap(usbc, true);
 		if (usbc->pd_active) {
 			usbc->vbus_suppressed = true;
 			max77705_usbc_set_vbus(usbc, false);
@@ -1388,7 +1388,7 @@ static void max77705_usbc_vdm_fetch(struct max77705_usbc *usbc, u8 vdm_id,
 	}
 }
 
-static void max77705_usbc_check_srccap(struct max77705_usbc *usbc)
+static void max77705_usbc_check_srccap(struct max77705_usbc *usbc, bool polled)
 {
 	u8 resp[30] = {};
 	u8 num, sel, i, best_idx = 0;
@@ -1402,6 +1402,12 @@ static void max77705_usbc_check_srccap(struct max77705_usbc *usbc)
 	dev_info(usbc->dev, "PD SRCCAP cmd ret=%d resp0=0x%02x sel=%u num=%u\n",
 		 ret, resp[0], sel, num);
 	if (ret)
+		return;
+	/*
+	 * The firmware keeps the offers of an earlier charger after it is gone,
+	 * but not the selection. A port without PD must not get its limits.
+	 */
+	if (polled && !sel)
 		return;
 	for (i = 0; i < num; i++) {
 		u32 pdo = resp[1 + i * 4] |
@@ -1478,12 +1484,12 @@ static void max77705_usbc_handle_pd_power(struct max77705_usbc *usbc)
 	if (pd0 == PDMSG_SRC_CAP_RECEIVED) {
 		usbc->vbus_suppressed = true;
 		max77705_usbc_set_vbus(usbc, false);
-		max77705_usbc_check_srccap(usbc);
+		max77705_usbc_check_srccap(usbc, false);
 	} else if (pd0 == PDMSG_PS_RDY_RECEIVED) {
 		usbc->vbus_suppressed = true;
 		max77705_usbc_set_vbus(usbc, false);
 		if (!usbc->pd_active)
-			max77705_usbc_check_srccap(usbc);
+			max77705_usbc_check_srccap(usbc, false);
 		if (usbc->pd_active && usbc->pd_ua > 0) {
 			dev_info(usbc->dev, "PD PS_RDY: %dmV limit %dmA\n",
 				 usbc->pd_mv, usbc->pd_ua / 1000);
