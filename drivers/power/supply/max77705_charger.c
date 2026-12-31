@@ -9,15 +9,21 @@
 
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
+#include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/max77693-common.h>
 #include <linux/mfd/max77705-private.h>
 #include <linux/power/max77705_charger.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+
+#define TEMP_POLL_MS		10000
+#define TEMP_RECHECK_MS		1000
+#define TEMP_HYSTERESIS_MC	2000
 
 static const char *max77705_charger_model		= "max77705";
 static const char *max77705_charger_manufacturer	= "Maxim Integrated";
@@ -142,6 +148,15 @@ static void max77705_charger_disable(void *data)
 	rv = regmap_field_write(chg->rfield[MAX77705_CHG_EN], MAX77705_CHG_DISABLE);
 	if (rv)
 		dev_err(chg->dev, "unable to disable the charger: %d\n", rv);
+}
+
+/* The mode without OTG or UNO. BUCK alone runs the system, not the battery. */
+static unsigned int max77705_input_mode(struct max77705_charger_data *chg)
+{
+	if (chg->bypass || chg->temp_health != POWER_SUPPLY_HEALTH_GOOD)
+		return MAX77705_BUCK_MASK;
+
+	return MAX77705_CHG_MASK | MAX77705_BUCK_MASK;
 }
 
 /* VBUS is a valid input as well while this device supplies it. */
@@ -391,6 +406,10 @@ static int max77705_get_health(struct max77705_charger_data *chg, int *val)
 		if (ret || (*val != POWER_SUPPLY_HEALTH_GOOD))
 			return ret;
 	}
+	if (chg->temp_health != POWER_SUPPLY_HEALTH_GOOD) {
+		*val = chg->temp_health;
+		return 0;
+	}
 	return max77705_get_battery_health(chg, val);
 }
 
@@ -577,10 +596,11 @@ static void max77705_chgin_isr_work(struct work_struct *work)
 	if (!max77705_get_inputs(chg, &inputs)) {
 		uno_lost = chg->uno_enabled && inputs;
 		if (uno_lost || (!inputs && !chg->otg_enabled && !chg->uno_enabled)) {
+			chg->bypass = false;
 			regmap_field_write(chg->rfield[MAX77705_CHGPROT],
 					   MAX77705_CHGPROT_UNLOCKED);
 			regmap_field_write(chg->rfield[MAX77705_MODE],
-					   MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
+					   max77705_input_mode(chg));
 		}
 		if (uno_lost) {
 			regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
@@ -593,7 +613,82 @@ static void max77705_chgin_isr_work(struct work_struct *work)
 		regulator_notifier_call_chain(chg->uno_rdev,
 					      REGULATOR_EVENT_FORCE_DISABLE, NULL);
 
+	if (chg->batt_temp)
+		mod_delayed_work(chg->wqueue, &chg->temp_work, 0);
+
 	power_supply_changed(chg->psy_chg);
+}
+
+/*
+ * The chip does not know the battery temperature, so stop charging here when
+ * it leaves the range of the battery. A single reading can be wrong.
+ */
+static void max77705_check_temp(struct max77705_charger_data *chg, int temp)
+{
+	int min = chg->bat_info->temp_min * 1000;
+	int max = chg->bat_info->temp_max * 1000;
+	int health = POWER_SUPPLY_HEALTH_GOOD;
+
+	if (chg->temp_health == POWER_SUPPLY_HEALTH_COLD)
+		min += TEMP_HYSTERESIS_MC;
+	else if (chg->temp_health == POWER_SUPPLY_HEALTH_OVERHEAT)
+		max -= TEMP_HYSTERESIS_MC;
+
+	if (temp <= min)
+		health = POWER_SUPPLY_HEALTH_COLD;
+	else if (temp >= max)
+		health = POWER_SUPPLY_HEALTH_OVERHEAT;
+
+	if (health == chg->temp_health) {
+		chg->temp_recheck = false;
+		return;
+	}
+	chg->temp_recheck = !chg->temp_recheck;
+	if (chg->temp_recheck)
+		return;
+
+	mutex_lock(&chg->mode_lock);
+	chg->temp_health = health;
+	if (!chg->otg_enabled && !chg->uno_enabled) {
+		regmap_field_write(chg->rfield[MAX77705_CHGPROT],
+				   MAX77705_CHGPROT_UNLOCKED);
+		regmap_field_write(chg->rfield[MAX77705_MODE],
+				   max77705_input_mode(chg));
+	}
+	mutex_unlock(&chg->mode_lock);
+
+	dev_warn(chg->dev, "battery at %d mC, charging %s\n", temp,
+		 health == POWER_SUPPLY_HEALTH_GOOD ? "allowed" : "stopped");
+	power_supply_changed(chg->psy_chg);
+}
+
+static void max77705_temp_work(struct work_struct *work)
+{
+	struct max77705_charger_data *chg =
+		container_of(work, struct max77705_charger_data, temp_work.work);
+	int status = POWER_SUPPLY_STATUS_UNKNOWN;
+	int temp, ret;
+
+	ret = iio_read_channel_processed(chg->batt_temp, &temp);
+	if (ret < 0)
+		dev_warn_ratelimited(chg->dev, "cannot read the battery temperature: %d\n",
+				     ret);
+	else
+		max77705_check_temp(chg, temp);
+
+	/* This work does not run in suspend, so stay awake while charging */
+	max77705_get_status(chg, &status);
+	if (status == POWER_SUPPLY_STATUS_DISCHARGING ||
+	    status == POWER_SUPPLY_STATUS_FULL)
+		pm_relax(chg->dev);
+	else
+		pm_stay_awake(chg->dev);
+
+	if (status != POWER_SUPPLY_STATUS_DISCHARGING ||
+	    chg->temp_health != POWER_SUPPLY_HEALTH_GOOD || chg->temp_recheck)
+		queue_delayed_work(chg->wqueue, &chg->temp_work,
+				   msecs_to_jiffies(chg->temp_recheck ?
+						    TEMP_RECHECK_MS : TEMP_POLL_MS));
 }
 
 static void max77705_wcin_work(struct work_struct *work)
@@ -793,9 +888,10 @@ static int max77705_otg_vbus_disable(struct regulator_dev *rdev)
 	mutex_lock(&chg->mode_lock);
 	ret = regmap_field_write(chg->rfield[MAX77705_CHGPROT],
 				 MAX77705_CHGPROT_UNLOCKED);
+	chg->bypass = false;
 	if (!ret)
 		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
-					 MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
+					 max77705_input_mode(chg));
 	if (!ret)
 		ret = regmap_field_write(chg->rfield[MAX77705_CHG_EN], 1);
 	if (!ret) {
@@ -871,8 +967,9 @@ static int max77705_uno_disable(struct regulator_dev *rdev)
 
 	mutex_lock(&chg->mode_lock);
 	if (chg->uno_enabled) {
+		chg->bypass = false;
 		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
-					 MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
+					 max77705_input_mode(chg));
 		if (!ret)
 			ret = regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
 		if (!ret)
@@ -952,6 +1049,7 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	chg->dev = dev;
+	chg->temp_health = POWER_SUPPLY_HEALTH_GOOD;
 	mutex_init(&chg->mode_lock);
 	i2c_set_clientdata(i2c, chg);
 
@@ -972,6 +1070,13 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 		if (IS_ERR(chg->rfield[i]))
 			return dev_err_probe(dev, PTR_ERR(chg->rfield[i]),
 					     "cannot allocate regmap field\n");
+	}
+
+	if (IS_REACHABLE(CONFIG_IIO) && device_property_present(dev, "io-channels")) {
+		chg->batt_temp = devm_iio_channel_get(dev, "batt-temp");
+		if (IS_ERR(chg->batt_temp))
+			return dev_err_probe(dev, PTR_ERR(chg->batt_temp),
+					     "cannot get the battery thermistor\n");
 	}
 
 	pscfg.fwnode = dev_fwnode(dev);
@@ -999,9 +1104,20 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to initialize wireless input work\n");
 
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(dev, &chg->temp_work, max77705_temp_work);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to initialize temperature work\n");
+
 	ret = max77705_charger_initialize(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to initialize charger IC\n");
+
+	if (chg->bat_info->temp_min == INT_MIN || chg->bat_info->temp_max == INT_MAX)
+		chg->batt_temp = NULL;
 
 	{
 		struct regulator_config rcfg = {
@@ -1030,6 +1146,8 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 		return ret;
 
 	queue_delayed_work(chg->wqueue, &chg->wcin_work, 0);
+	if (chg->batt_temp)
+		queue_delayed_work(chg->wqueue, &chg->temp_work, 0);
 
 	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_AICL_I),
 					NULL, max77705_aicl_irq,
@@ -1068,16 +1186,8 @@ static ssize_t bypass_charging_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
 {
 	struct max77705_charger_data *chg = dev_get_drvdata(dev);
-	unsigned int mode = 0;
-	int ret;
 
-	ret = regmap_field_read(chg->rfield[MAX77705_MODE], &mode);
-	if (ret)
-		return ret;
-
-	return sysfs_emit(buf, "%d\n",
-			 (!(mode & MAX77705_CHG_MASK) && (mode & MAX77705_BUCK_MASK) &&
-			  !chg->otg_enabled && !chg->uno_enabled) ? 1 : 0);
+	return sysfs_emit(buf, "%d\n", chg->bypass);
 }
 
 static ssize_t bypass_charging_store(struct device *dev,
@@ -1097,12 +1207,12 @@ static ssize_t bypass_charging_store(struct device *dev,
 		mutex_unlock(&chg->mode_lock);
 		return -EBUSY;
 	}
+	chg->bypass = bypass;
 	ret = regmap_field_write(chg->rfield[MAX77705_CHGPROT],
 				 MAX77705_CHGPROT_UNLOCKED);
 	if (!ret)
 		ret = regmap_field_write(chg->rfield[MAX77705_MODE],
-					 bypass ? MAX77705_BUCK_MASK :
-					 (MAX77705_CHG_MASK | MAX77705_BUCK_MASK));
+					 max77705_input_mode(chg));
 	mutex_unlock(&chg->mode_lock);
 	if (ret)
 		return ret;
@@ -1132,8 +1242,9 @@ static void max77705_charger_shutdown(struct i2c_client *client)
 	chg->uno_enabled = false;
 	regmap_field_write(chg->rfield[MAX77705_CHGPROT],
 			   MAX77705_CHGPROT_UNLOCKED);
+	chg->bypass = false;
 	regmap_field_write(chg->rfield[MAX77705_MODE],
-			   MAX77705_CHG_MASK | MAX77705_BUCK_MASK);
+			   max77705_input_mode(chg));
 	regmap_field_write(chg->rfield[MAX77705_VBYPSET], 0);
 	regmap_field_write(chg->rfield[MAX77705_CHG_EN], 1);
 	mutex_unlock(&chg->mode_lock);
@@ -1153,3 +1264,4 @@ module_i2c_driver(max77705_charger_driver);
 MODULE_AUTHOR("Dzmitry Sankouski <dsankouski@gmail.com>");
 MODULE_DESCRIPTION("Maxim MAX77705 charger driver");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IIO_CONSUMER");

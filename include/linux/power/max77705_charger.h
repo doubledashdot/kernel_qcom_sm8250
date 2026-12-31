@@ -203,6 +203,11 @@ struct max77705_charger_data {
 	struct workqueue_struct *wqueue;
 	struct work_struct	chgin_work;
 	struct delayed_work	wcin_work;
+	struct delayed_work	temp_work;
+	struct iio_channel	*batt_temp;
+	int			temp_health;	/* why charging is stopped, or GOOD */
+	bool			temp_recheck;
+	bool			bypass;
 	struct power_supply	*psy_chg;
 	struct mutex		mode_lock;
 	bool			otg_enabled;
