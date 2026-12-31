@@ -1110,7 +1110,11 @@ int __init early_init_dt_scan_chosen(char *cmdline)
 
 	rng_seed = of_get_flat_dt_prop(node, "rng-seed", &l);
 	if (rng_seed && l > 0) {
-		add_bootloader_randomness(rng_seed, l);
+		/* Some bootloaders clear the seed before they pass it on. */
+		if (memchr_inv(rng_seed, 0, l))
+			add_bootloader_randomness(rng_seed, l);
+		else
+			pr_warn("ignoring all-zero rng-seed\n");
 
 		/* try to clear seed so it won't be found. */
 		fdt_nop_property(initial_boot_params, node, "rng-seed");
