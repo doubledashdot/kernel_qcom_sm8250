@@ -88,6 +88,15 @@ struct q6asm_ape_cfg {
 	u32 seek_table_present;
 };
 
+#define Q6ASM_EQ_MAX_BANDS	12
+#define Q6ASM_TOPOLOGY_BUF_SIZE	4096
+
+struct q6asm_eq_band {
+	u32 freq_mhz;		/* centre frequency in millihertz */
+	s32 gain_mb;		/* gain in millibels */
+	u32 q_factor;		/* quality factor, Q8 */
+};
+
 typedef void (*q6asm_cb) (uint32_t opcode, uint32_t token,
 			  void *payload, void *priv);
 struct audio_client;
@@ -99,7 +108,15 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 		      uint32_t msw_ts, uint32_t lsw_ts, uint32_t wflags);
 int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 		     uint32_t format, u32 codec_profile,
-		     uint16_t bits_per_sample, bool is_gapless);
+		     uint16_t bits_per_sample, bool is_gapless,
+		     bool postproc);
+int q6asm_add_effects_topology(struct audio_client *ac, void *buf,
+			       phys_addr_t phys);
+int q6asm_set_eq_enable(struct audio_client *ac, uint32_t stream_id,
+			bool enable);
+int q6asm_set_eq_bands(struct audio_client *ac, uint32_t stream_id,
+		       const struct q6asm_eq_band *bands,
+		       unsigned int num_bands);
 
 int q6asm_open_read(struct audio_client *ac, uint32_t stream_id,
 		    uint32_t format, uint16_t bits_per_sample);
