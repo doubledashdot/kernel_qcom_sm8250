@@ -11,6 +11,7 @@
 #include <linux/devfreq/governor_adreno_tz.h>
 #include <linux/errno.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/spinlock.h>
 
@@ -31,6 +32,9 @@ static DEFINE_SPINLOCK(suspend_lock);
 
 /* 50ms, larger than any standard frame length, but less than the idle timer. */
 #define BUSY_TIME_CEILING		50000 /* us */
+
+/* Same as the upthreshold that msm uses for simple_ondemand */
+#define BUSY_PERCENT_MAX		50
 
 static u64 suspend_start;
 static u64 suspend_time;
@@ -208,12 +212,34 @@ static int adreno_tz_init(struct devfreq_msm_adreno_tz_data *priv,
 	return ret;
 }
 
+/*
+ * TZ keeps the lowest level at a load of 60%, and leaves the rest to boosts from
+ * user space. Find the lowest OPP that keeps the load below the threshold.
+ */
+static unsigned long adreno_tz_min_freq(struct devfreq *devfreq,
+					unsigned long cur_freq,
+					u64 total_time, u64 busy_time)
+{
+	struct devfreq_dev_profile *profile = devfreq->profile;
+	unsigned int i;
+	u64 freq;
+
+	freq = div64_u64((u64)cur_freq * busy_time * 100,
+			 total_time * BUSY_PERCENT_MAX);
+	for (i = 0; i < profile->max_state - 1; i++)
+		if (profile->freq_table[i] >= freq)
+			break;
+
+	return profile->freq_table[i];
+}
+
 static int adreno_tz_get_target_freq(struct devfreq *devfreq,
 				     unsigned long *freq)
 {
 	struct devfreq_dev_status *status = &devfreq->last_status;
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 	int level, level_offset, ret;
+	unsigned long min_freq;
 	int context_count = 0;
 
 	ret = devfreq_update_stats(devfreq);
@@ -275,6 +301,9 @@ static int adreno_tz_get_target_freq(struct devfreq *devfreq,
 				       context_count, priv, &level_offset);
 	}
 
+	min_freq = adreno_tz_min_freq(devfreq, status->current_frequency,
+				      priv->total_time, priv->busy_time);
+
 	priv->total_time = 0;
 	priv->busy_time = 0;
 	if (ret)
@@ -289,7 +318,7 @@ static int adreno_tz_get_target_freq(struct devfreq *devfreq,
 	level = max(level, 0);
 	level = min_t(int, level, devfreq->profile->max_state - 1);
 
-	*freq = devfreq->profile->freq_table[level];
+	*freq = max(devfreq->profile->freq_table[level], min_freq);
 
 	pr_debug("TZ suggests %lu Hz (level = %u)\n", *freq, level);
 
