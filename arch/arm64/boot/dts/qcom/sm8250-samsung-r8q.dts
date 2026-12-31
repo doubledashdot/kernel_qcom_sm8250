@@ -1629,6 +1629,10 @@
 	};
 };
 
+&q6routing {
+	firmware-name = "samsung/r8q/soundbooster.bin";
+};
+
 &adsp {
 	glink-edge {
 		apr {
