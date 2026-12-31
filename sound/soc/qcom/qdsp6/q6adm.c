@@ -26,6 +26,8 @@
 #define ADM_CMD_DEVICE_CLOSE_V5		0x00010327
 #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5	0x00010325
 
+#define ADM_CMD_SET_PP_PARAMS_V5	0x00010328
+
 #define TIMEOUT_MS 1000
 #define RESET_COPP_ID 99
 #define INVALID_COPP_ID 0xFF
@@ -33,6 +35,20 @@
 #define ADM_LEGACY_DEVICE_SESSION	0
 #define ADM_MATRIX_ID_AUDIO_RX		0
 #define ADM_MATRIX_ID_AUDIO_TX		1
+
+struct q6adm_cmd_set_pp_params_v5 {
+	__le32 payload_addr_lsw;
+	__le32 payload_addr_msw;
+	/* 0 if the parameters follow in this message */
+	__le32 mem_map_handle;
+	__le32 payload_size;
+	/* The only parameter */
+	__le32 module_id;
+	__le32 param_id;
+	__le16 param_size;
+	__le16 reserved;
+	u8 param_data[];
+} __packed;
 
 struct q6copp {
 	int afe_port;
@@ -222,6 +238,7 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 		switch (result->opcode) {
 		case ADM_CMD_DEVICE_OPEN_V5:
 		case ADM_CMD_DEVICE_CLOSE_V5:
+		case ADM_CMD_SET_PP_PARAMS_V5:
 			list_for_each_entry(copp, &adm->copps_list, node) {
 				if ((port_idx == copp->afe_port) && (copp_idx == copp->copp_idx)) {
 					copp->result = *result;
@@ -437,6 +454,53 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	return copp;
 }
 EXPORT_SYMBOL_GPL(q6adm_open);
+
+/**
+ * q6adm_set_param() - set a parameter of a module in the topology of a copp
+ *
+ * @copp: Pointer to valid copp
+ * @module_id: module in the topology
+ * @param_id: parameter of the module
+ * @data: value, in the byte order of the DSP
+ * @size: size of the value, a multiple of 4
+ *
+ * Return: Will be an negative on error or a zero on success.
+ */
+int q6adm_set_param(struct q6copp *copp, u32 module_id, u32 param_id,
+		    const void *data, size_t size)
+{
+	struct q6adm_cmd_set_pp_params_v5 *cmd;
+	int pkt_size = APR_HDR_SIZE + struct_size(cmd, param_data, size);
+	int afe_port = q6afe_get_port_id(copp->afe_port);
+	struct apr_pkt *pkt;
+	int ret;
+
+	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	pkt = p;
+	cmd = p + APR_HDR_SIZE;
+	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					   APR_HDR_LEN(APR_HDR_SIZE),
+					   APR_PKT_VER);
+	pkt->hdr.pkt_size = pkt_size;
+	pkt->hdr.src_port = afe_port;
+	pkt->hdr.dest_port = copp->id;
+	pkt->hdr.token = copp->afe_port << 16 | copp->copp_idx;
+	pkt->hdr.opcode = ADM_CMD_SET_PP_PARAMS_V5;
+	cmd->payload_size = cpu_to_le32(struct_size(cmd, param_data, size) -
+					offsetof(typeof(*cmd), module_id));
+	cmd->module_id = cpu_to_le32(module_id);
+	cmd->param_id = cpu_to_le32(param_id);
+	cmd->param_size = cpu_to_le16(size);
+	memcpy(cmd->param_data, data, size);
+
+	ret = q6adm_apr_send_copp_pkt(copp->adm, copp, pkt, 0);
+
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(q6adm_set_param);
 
 /**
  * q6adm_get_copp_id() - get copp index

@@ -339,8 +339,10 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	/* ALSA resets appl_ptr for every prepare, including xrun recovery. */
 	prtd->queue_ptr = 0;
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		postproc = q6asm_dai_use_postproc(dev, pdata, prtd);
+		q6routing_load_tuning(dev, pdata->sid);
+	}
 
 	ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
 				       prtd->phys,

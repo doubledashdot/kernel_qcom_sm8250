@@ -4,8 +4,10 @@
 
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
+#include <linux/dma-mapping.h>
 #include <linux/init.h>
 #include <linux/err.h>
+#include <linux/firmware.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -22,9 +24,40 @@
 #include "q6afe.h"
 #include "q6asm.h"
 #include "q6adm.h"
+#include "q6core.h"
 #include "q6routing.h"
 
 #define DRV_NAME "q6routing-component"
+
+/* Samsung SoundBooster, a module in the DSP firmware of their phones */
+#define MODULE_ID_SOUNDBOOSTER		0x10001f01
+#define SOUNDBOOSTER_PARAM_VOLUME	0x10001f00
+#define SOUNDBOOSTER_PARAM_ENABLE	0x10001f04
+/* The module is silent until it knows the volume step. This is the last. */
+#define SOUNDBOOSTER_VOLUME_MAX		15
+
+#define TUNING_MAGIC			0x4e543651 /* Q6TN */
+#define TUNING_MAX_MODULES		16
+#define TUNING_MAX_PARAM_SIZE		SZ_4K
+#define TUNING_TABLE_SIZE		SZ_4K
+
+/* The tuning file: this header, the module IDs, and the parameters */
+struct q6routing_tuning {
+	__le32 magic;
+	__le32 port_id;
+	__le32 sample_rate;
+	__le32 channels;
+	__le32 topology;
+	__le32 num_modules;
+	__le32 modules[];
+} __packed;
+
+struct q6routing_tuning_param {
+	__le32 module_id;
+	__le32 param_id;
+	__le32 size;
+	u8 data[];
+} __packed;
 
 #define Q6ROUTING_RX_MIXERS(id)						\
 	SOC_SINGLE_EXT("MultiMedia1", id,				\
@@ -380,9 +413,202 @@ struct msm_routing_data {
 	struct session_data port_data[AFE_MAX_PORTS];
 	struct device *dev;
 	struct mutex lock;
+	const char *tuning_name;
+	const struct firmware *tuning_fw;
+	bool tuning_loaded;
+	/* The port plays to the device that the tuning is for */
+	bool tuning_switch;
 };
 
 static struct msm_routing_data *routing_data;
+
+static bool soundbooster = true;
+
+static const struct q6routing_tuning *
+q6routing_get_tuning(struct msm_routing_data *data)
+{
+	return data->tuning_fw ? (const void *)data->tuning_fw->data : NULL;
+}
+
+/* Returns the open copp that runs the tuning. Called with the lock held. */
+static struct q6copp *q6routing_get_tuned_copp(struct msm_routing_data *data)
+{
+	const struct q6routing_tuning *tuning = q6routing_get_tuning(data);
+	int i, j;
+
+	if (!tuning)
+		return NULL;
+
+	for (i = 0; i < MAX_SESSIONS; i++) {
+		struct session_data *session = &data->sessions[i];
+
+		if (session->port_id != le32_to_cpu(tuning->port_id))
+			continue;
+
+		for_each_set_bit(j, &session->copp_map, MAX_COPPS_PER_PORT)
+			if (session->copps[j])
+				return session->copps[j];
+	}
+
+	return NULL;
+}
+
+static int q6routing_enable_tuning(struct msm_routing_data *data,
+				   struct q6copp *copp)
+{
+	__le32 enable = cpu_to_le32(soundbooster && data->tuning_switch);
+
+	return q6adm_set_param(copp, MODULE_ID_SOUNDBOOSTER,
+			       SOUNDBOOSTER_PARAM_ENABLE, &enable,
+			       sizeof(enable));
+}
+
+static int q6routing_apply_tuning(struct msm_routing_data *data,
+				  struct q6copp *copp)
+{
+	const struct q6routing_tuning *tuning = q6routing_get_tuning(data);
+	size_t pos = struct_size(tuning, modules,
+				 le32_to_cpu(tuning->num_modules));
+	__le32 volume = cpu_to_le32(SOUNDBOOSTER_VOLUME_MAX);
+	int ret;
+
+	while (pos < data->tuning_fw->size) {
+		const struct q6routing_tuning_param *param =
+			(const void *)data->tuning_fw->data + pos;
+		u32 size = le32_to_cpu(param->size);
+
+		ret = q6adm_set_param(copp, le32_to_cpu(param->module_id),
+				      le32_to_cpu(param->param_id),
+				      param->data, size);
+		if (ret)
+			return ret;
+
+		pos += struct_size(param, data, size);
+	}
+
+	ret = q6adm_set_param(copp, MODULE_ID_SOUNDBOOSTER,
+			      SOUNDBOOSTER_PARAM_VOLUME, &volume,
+			      sizeof(volume));
+	if (ret)
+		return ret;
+
+	return q6routing_enable_tuning(data, copp);
+}
+
+static bool q6routing_tuning_is_valid(const struct firmware *fw)
+{
+	const struct q6routing_tuning *tuning = (const void *)fw->data;
+	size_t pos;
+
+	if (fw->size < sizeof(*tuning) ||
+	    le32_to_cpu(tuning->magic) != TUNING_MAGIC ||
+	    le32_to_cpu(tuning->port_id) >= AFE_MAX_PORTS ||
+	    le32_to_cpu(tuning->num_modules) > TUNING_MAX_MODULES)
+		return false;
+
+	pos = struct_size(tuning, modules, le32_to_cpu(tuning->num_modules));
+	while (pos < fw->size) {
+		const struct q6routing_tuning_param *param =
+			(const void *)fw->data + pos;
+		u32 size;
+
+		if (fw->size - pos < sizeof(*param))
+			return false;
+
+		size = le32_to_cpu(param->size);
+		if (size > TUNING_MAX_PARAM_SIZE || size % sizeof(u32) ||
+		    size > fw->size - pos - sizeof(*param))
+			return false;
+
+		pos += struct_size(param, data, size);
+	}
+
+	return pos == fw->size;
+}
+
+static int q6routing_register_topology(const struct q6routing_tuning *tuning,
+				       struct device *dma_dev, s64 sid)
+{
+	int i, ret, n = 0;
+	dma_addr_t dma;
+	__le32 *table;
+
+	table = dma_alloc_coherent(dma_dev, TUNING_TABLE_SIZE, &dma, GFP_KERNEL);
+	if (!table)
+		return -ENOMEM;
+
+	table[n++] = cpu_to_le32(1); /* topologies */
+	table[n++] = cpu_to_le32(2); /* version of the topology */
+	table[n++] = tuning->topology;
+	table[n++] = cpu_to_le32(1); /* version of the module list */
+	table[n++] = tuning->num_modules;
+	for (i = 0; i < le32_to_cpu(tuning->num_modules); i++) {
+		table[n++] = tuning->modules[i];
+		table[n++] = cpu_to_le32(1 << 16); /* use the module */
+	}
+
+	ret = q6core_register_topologies(sid < 0 ? dma : dma | (sid << 32),
+					 n * sizeof(*table), TUNING_TABLE_SIZE);
+	dma_free_coherent(dma_dev, TUNING_TABLE_SIZE, table, dma);
+
+	return ret;
+}
+
+/**
+ * q6routing_load_tuning() - Load the tuning of a port, once
+ *
+ * @dma_dev: Device to allocate memory with that the DSP can read.
+ * @sid: Stream ID of that device, negative if it has none.
+ *
+ * Without a tuning the port plays unprocessed.
+ */
+void q6routing_load_tuning(struct device *dma_dev, s64 sid)
+{
+	struct msm_routing_data *data = routing_data;
+	const struct firmware *fw;
+	int ret;
+
+	if (!data)
+		return;
+
+	guard(mutex)(&data->lock);
+
+	if (!data->tuning_name || data->tuning_loaded)
+		return;
+
+	data->tuning_loaded = true;
+
+	ret = request_firmware(&fw, data->tuning_name, data->dev);
+	if (ret)
+		return;
+
+	if (q6routing_tuning_is_valid(fw))
+		ret = q6routing_register_topology((const void *)fw->data,
+						  dma_dev, sid);
+	else
+		ret = -EINVAL;
+
+	if (ret) {
+		dev_err(data->dev, "Cannot use %s: %d\n", data->tuning_name, ret);
+		release_firmware(fw);
+		return;
+	}
+
+	data->tuning_fw = fw;
+}
+EXPORT_SYMBOL_GPL(q6routing_load_tuning);
+
+/* Whether the DSP runs the tuning on a stream to the port */
+static bool q6routing_use_tuning(struct msm_routing_data *data,
+				 struct session_data *session)
+{
+	const struct q6routing_tuning *tuning = q6routing_get_tuning(data);
+
+	return tuning && session->path_type == ADM_PATH_PLAYBACK &&
+	       session->port_id == le32_to_cpu(tuning->port_id) &&
+	       session->sample_rate == le32_to_cpu(tuning->sample_rate) &&
+	       session->channels == le32_to_cpu(tuning->channels);
+}
 
 /**
  * q6routing_stream_open() - Register a new stream for route setup
@@ -402,6 +628,8 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	struct q6copp *copp;
 	int copp_idx;
 	struct session_data *session, *pdata;
+	struct q6copp *tuned_copp = NULL;
+	bool tuned;
 
 	if (!routing_data) {
 		pr_err("Routing driver not yet ready\n");
@@ -442,10 +670,32 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 
 	payload.num_copps = 0; /* only RX needs to use payload */
 	topology = NULL_COPP_TOPOLOGY;
+	tuned = q6routing_use_tuning(routing_data, session);
+	if (tuned) {
+		tuned_copp = q6routing_get_tuned_copp(routing_data);
+		topology = le32_to_cpu(q6routing_get_tuning(routing_data)->topology);
+	}
+
 	copp = q6adm_open(routing_data->dev, session->port_id,
 			      session->path_type, session->sample_rate,
 			      session->channels, topology, perf_mode,
 			      session->bits_per_sample, 0, 0);
+
+	if (tuned && !IS_ERR_OR_NULL(copp) && copp != tuned_copp &&
+	    q6routing_apply_tuning(routing_data, copp)) {
+		q6adm_close(routing_data->dev, copp);
+		copp = NULL;
+	}
+
+	if (tuned && IS_ERR_OR_NULL(copp)) {
+		dev_err(routing_data->dev, "The DSP refused the tuning\n");
+		release_firmware(routing_data->tuning_fw);
+		routing_data->tuning_fw = NULL;
+		copp = q6adm_open(routing_data->dev, session->port_id,
+				  session->path_type, session->sample_rate,
+				  session->channels, NULL_COPP_TOPOLOGY,
+				  perf_mode, session->bits_per_sample, 0, 0);
+	}
 
 	if (IS_ERR_OR_NULL(copp)) {
 		mutex_unlock(&routing_data->lock);
@@ -499,6 +749,11 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 {
 	struct session_data *session;
 	int idx;
+
+	if (!routing_data)
+		return;
+
+	guard(mutex)(&routing_data->lock);
 
 	session = get_session_from_id(routing_data, fedai_id);
 	if (!session)
@@ -1207,6 +1462,73 @@ static int routing_hw_params(struct snd_soc_component *component,
 	return 0;
 }
 
+/* Called with the lock held */
+static void q6routing_update_tuning(struct msm_routing_data *data)
+{
+	struct q6copp *copp = q6routing_get_tuned_copp(data);
+
+	/* The next stream gets the new state if this fails, the error is logged */
+	if (copp)
+		q6routing_enable_tuning(data, copp);
+}
+
+static int q6routing_get_tuning_switch(struct snd_kcontrol *kcontrol,
+				       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct msm_routing_data *data = dev_get_drvdata(c->dev);
+
+	ucontrol->value.integer.value[0] = data->tuning_switch;
+
+	return 0;
+}
+
+static int q6routing_put_tuning_switch(struct snd_kcontrol *kcontrol,
+				       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct msm_routing_data *data = dev_get_drvdata(c->dev);
+	bool enable = ucontrol->value.integer.value[0];
+
+	guard(mutex)(&data->lock);
+
+	if (enable == data->tuning_switch)
+		return 0;
+
+	data->tuning_switch = enable;
+	q6routing_update_tuning(data);
+
+	return 1;
+}
+
+static const struct snd_kcontrol_new q6routing_tuning_controls[] = {
+	SOC_SINGLE_BOOL_EXT("SoundBooster Switch", 0,
+			    q6routing_get_tuning_switch,
+			    q6routing_put_tuning_switch),
+};
+
+/* The user's choice, it outlives the sound card when the DSP restarts */
+static int soundbooster_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (ret || !routing_data)
+		return ret;
+
+	guard(mutex)(&routing_data->lock);
+	q6routing_update_tuning(routing_data);
+
+	return 0;
+}
+
+static const struct kernel_param_ops soundbooster_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = soundbooster_set,
+	.get = param_get_bool,
+};
+module_param_cb(soundbooster, &soundbooster_ops, &soundbooster, 0644);
+MODULE_PARM_DESC(soundbooster, "Allow Samsung SoundBooster on the speakers (default: on)");
+
 static int msm_routing_probe(struct snd_soc_component *c)
 {
 	int i;
@@ -1216,7 +1538,11 @@ static int msm_routing_probe(struct snd_soc_component *c)
 		routing_data->sessions[i].fedai_id = -1;
 	}
 
-	return 0;
+	if (!routing_data->tuning_name)
+		return 0;
+
+	return snd_soc_add_component_controls(c, q6routing_tuning_controls,
+					      ARRAY_SIZE(q6routing_tuning_controls));
 }
 
 static unsigned int q6routing_reg_read(struct snd_soc_component *component,
@@ -1254,6 +1580,8 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	routing_data->dev = dev;
+	of_property_read_string(dev->of_node, "firmware-name",
+				&routing_data->tuning_name);
 
 	mutex_init(&routing_data->lock);
 	dev_set_drvdata(dev, routing_data);
@@ -1264,6 +1592,7 @@ static int q6pcm_routing_probe(struct platform_device *pdev)
 
 static void q6pcm_routing_remove(struct platform_device *pdev)
 {
+	release_firmware(routing_data->tuning_fw);
 	kfree(routing_data);
 	routing_data = NULL;
 }
