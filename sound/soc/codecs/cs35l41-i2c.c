@@ -81,6 +81,7 @@ static struct i2c_driver cs35l41_i2c_driver = {
 	.driver = {
 		.name		= "cs35l41",
 		.pm		= pm_ptr(&cs35l41_pm_ops),
+		.dev_groups	= cs35l41_groups,
 		.of_match_table = of_match_ptr(cs35l41_of_match),
 		.acpi_match_table = ACPI_PTR(cs35l41_acpi_match),
 	},
