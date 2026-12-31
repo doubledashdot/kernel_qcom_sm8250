@@ -187,6 +187,7 @@
 		charge-full-design-microamp-hours = <4500000>;
 		constant-charge-voltage-max-microvolt = <4350000>;
 		constant-charge-current-max-microamp = <3000000>;
+		operating-range-celsius = <0 50>;
 	};
 
 	vib_pwm: pwm {
@@ -359,6 +360,8 @@
 		compatible = "maxim,max77705-charger";
 		reg = <0x69>;
 		monitored-battery = <&battery>;
+		io-channels = <&pm8150l_adc ADC5_GPIO1_100K_PU>;
+		io-channel-names = "batt-temp";
 		interrupt-parent = <&max77705>;
 		interrupts = <0>;
 
