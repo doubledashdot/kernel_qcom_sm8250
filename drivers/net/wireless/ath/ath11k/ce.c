@@ -472,6 +472,12 @@ static struct sk_buff *ath11k_ce_completed_send_next(struct ath11k_ce_pipe *pipe
 
 	spin_lock_bh(&srng->lock);
 
+	/* A failed firmware restart leaves the rings cleared */
+	if (!srng->initialized) {
+		skb = ERR_PTR(-EIO);
+		goto err_unlock;
+	}
+
 	ath11k_hal_srng_access_begin(ab, srng);
 
 	desc = ath11k_hal_srng_src_reap_next(ab, srng);
@@ -751,6 +757,12 @@ int ath11k_ce_send(struct ath11k_base *ab, struct sk_buff *skb, u8 pipe_id,
 	srng = &ab->hal.srng_list[pipe->src_ring->hal_ring_id];
 
 	spin_lock_bh(&srng->lock);
+
+	/* The rings are cleared until the firmware is up again */
+	if (unlikely(!srng->initialized)) {
+		ret = -ESHUTDOWN;
+		goto err_unlock;
+	}
 
 	ath11k_hal_srng_access_begin(ab, srng);
 
