@@ -1457,6 +1457,8 @@ static bool cs35l41_check_cspl_mbox_sts(enum cs35l41_cspl_mbox_cmd cmd,
 int cs35l41_set_cspl_mbox_cmd(struct device *dev, struct regmap *regmap,
 			      enum cs35l41_cspl_mbox_cmd cmd)
 {
+	/* The wake-up from hibernation has its own retries */
+	unsigned int polls = cmd == CSPL_MBOX_CMD_OUT_OF_HIBERNATE ? 5 : 15;
 	unsigned int sts = 0, i;
 	int ret;
 
@@ -1469,7 +1471,7 @@ int cs35l41_set_cspl_mbox_cmd(struct device *dev, struct regmap *regmap,
 	}
 
 	// Read mailbox status and verify it is appropriate for the given cmd
-	for (i = 0; i < 5; i++) {
+	for (i = 0; i < polls; i++) {
 		usleep_range(1000, 1100);
 
 		ret = regmap_read(regmap, CS35L41_DSP_MBOX_2, &sts);
