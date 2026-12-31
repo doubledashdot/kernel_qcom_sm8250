@@ -1630,7 +1630,7 @@
 };
 
 &q6routing {
-	firmware-name = "qcom/sm8250/Samsung/r8q/soundbooster.bin";
+	firmware-name = "samsung/r8q/soundbooster.bin";
 };
 
 &adsp {
