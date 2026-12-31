@@ -25,6 +25,12 @@ properties:
   "#sound-dai-cells":
     const: 0
 
+  firmware-name:
+    maxItems: 1
+    description:
+      File with the tuning of the speakers, a post-processing topology of the
+      DSP and its parameters.
+
 required:
   - compatible
   - "#sound-dai-cells"
