@@ -246,6 +246,8 @@ struct max77705_usbc {
 	bool vbus_enabled;
 	bool vbus_suppressed;
 	bool source;			/* what the charger was told */
+	bool vbus_checked;
+	bool own_vbus;			/* no supply showed up on attach */
 	bool dp_active;
 	bool dp_mux_enabled;
 	u16 dp_svid;
@@ -643,10 +645,41 @@ static void max77705_usbc_set_input_limit(struct max77705_usbc *usbc, int ua)
 	power_supply_put(psy);
 }
 
-/* CCSTAT_UFP: the partner takes power, unless a PD message swapped the roles. */
-static bool max77705_usbc_is_source(struct max77705_usbc *usbc, u8 cc_stat)
+/*
+ * CCSTAT_UFP: the partner takes power, unless a PD message swapped the roles.
+ * Some headsets are reported as CCSTAT_DFP, although they do not supply any.
+ */
+static bool max77705_usbc_is_source(struct max77705_usbc *usbc, u8 cc_stat,
+				    unsigned int bc)
 {
-	return cc_stat == CCSTAT_UFP && !usbc->vbus_suppressed && !usbc->pd_active;
+	if (usbc->pd_active)
+		return false;
+	if (cc_stat == CCSTAT_DFP)
+		return usbc->own_vbus && !FIELD_GET(BC_STATUS_CHGTYP, bc);
+
+	return cc_stat == CCSTAT_UFP && !usbc->vbus_suppressed;
+}
+
+/*
+ * A supply turns VBUS on within 275 ms of the attach (tVBUSON). If there is
+ * none by then, any later VBUS comes from this port.
+ */
+static void max77705_usbc_check_vbus(struct max77705_usbc *usbc, u8 cc_stat,
+				     unsigned int pd1, unsigned int *bc)
+{
+	int ret;
+
+	if (cc_stat == CCSTAT_NONE || usbc->vbus_checked)
+		return;
+
+	usbc->vbus_checked = true;
+	if (cc_stat != CCSTAT_DFP || !(pd1 & PD_STATUS1_DATAROLE))
+		return;
+
+	ret = regmap_read_poll_timeout(usbc->regmap, USBC_REG_BC_STATUS, *bc,
+				       *bc & BC_STATUS_VBUSDET,
+				       20 * USEC_PER_MSEC, 300 * USEC_PER_MSEC);
+	usbc->own_vbus = ret == -ETIMEDOUT;
 }
 
 /*
@@ -656,7 +689,7 @@ static bool max77705_usbc_is_source(struct max77705_usbc *usbc, u8 cc_stat)
 static void max77705_usbc_update_source(struct max77705_usbc *usbc, u8 cc_stat,
 					unsigned int bc)
 {
-	bool source = max77705_usbc_is_source(usbc, cc_stat);
+	bool source = max77705_usbc_is_source(usbc, cc_stat, bc);
 	union power_supply_propval val = { .intval = !source };
 	struct power_supply *psy;
 
@@ -703,6 +736,8 @@ static void max77705_usbc_reset_attach_state(struct max77705_usbc *usbc)
 	usbc->dp_pin_sent = false;
 	usbc->dp_hpd = false;
 	usbc->vbus_suppressed = false;
+	usbc->vbus_checked = false;
+	usbc->own_vbus = false;
 	usbc->pd_active = false;
 	usbc->srccap_tries = 0;
 	usbc->force_dp_pin = 0;
@@ -854,6 +889,7 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 		}
 	}
 
+	max77705_usbc_check_vbus(usbc, cc_stat, pd1, &bc);
 	max77705_usbc_update_source(usbc, cc_stat, bc);
 
 	/*
@@ -882,7 +918,8 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 			typec_set_data_role(usbc->port,
 					    device ? TYPEC_DEVICE : TYPEC_HOST);
 			typec_set_pwr_role(usbc->port,
-					   ext_vbus ? TYPEC_SINK : TYPEC_SOURCE);
+					   ext_vbus && !usbc->source ?
+					   TYPEC_SINK : TYPEC_SOURCE);
 		}
 		if (ext_vbus)
 			max77705_usbc_apply_input_limit(usbc, bc, cc0, cc_stat);
@@ -927,7 +964,7 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 			typec_set_data_role(usbc->port,
 					    pd_dfp ? TYPEC_HOST : TYPEC_DEVICE);
 			typec_set_pwr_role(usbc->port,
-					   max77705_usbc_is_source(usbc, cc_stat) ?
+					   max77705_usbc_is_source(usbc, cc_stat, bc) ?
 					   TYPEC_SOURCE : TYPEC_SINK);
 		}
 		if ((bc & BC_STATUS_VBUSDET) &&
@@ -991,7 +1028,8 @@ static void max77705_usbc_host_poll_work(struct work_struct *work)
 		cc_stat = CCSTAT_NONE;
 	}
 
-	if (!usbc->pd_active && usbc->srccap_tries < 12 &&
+	/* As a source, the firmware still returns what an earlier charger sent */
+	if (!usbc->pd_active && !usbc->source && usbc->srccap_tries < 12 &&
 	    !regmap_read(usbc->regmap, USBC_REG_PD_STATUS1, &pd1) &&
 	    !regmap_read(usbc->regmap, USBC_REG_BC_STATUS, &bc) &&
 	    (bc & BC_STATUS_VBUSDET) && (pd1 & BIT(6))) {
@@ -1028,7 +1066,7 @@ static void max77705_usbc_host_poll_work(struct work_struct *work)
 			if (!usbc->vbus_suppressed || usbc->vbus_enabled) {
 				usbc->vbus_suppressed = true;
 				max77705_usbc_set_vbus(usbc, false);
-				if (usbc->port)
+				if (usbc->port && !usbc->source)
 					typec_set_pwr_role(usbc->port, TYPEC_SINK);
 				max77705_usbc_apply_input_limit(usbc, bc, cc0, cc_stat);
 			}
