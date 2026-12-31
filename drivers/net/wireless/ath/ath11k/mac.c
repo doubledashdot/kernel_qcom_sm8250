@@ -6603,12 +6603,12 @@ static int ath11k_mac_config_mon_status_default(struct ath11k *ar, bool enable)
 	return ret;
 }
 
-static void ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
+static int ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
 {
 	int recovery_start_count;
 
 	if (!ab->is_reset)
-		return;
+		return 0;
 
 	recovery_start_count = atomic_inc_return(&ab->recovery_start_count);
 	ath11k_dbg(ab, ATH11K_DBG_MAC, "recovery start count %d\n", recovery_start_count);
@@ -6620,8 +6620,25 @@ static void ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
 
 	ath11k_dbg(ab, ATH11K_DBG_MAC, "waiting reconfigure...\n");
 
-	wait_for_completion_timeout(&ab->reconfigure_complete,
-				    ATH11K_RECONFIGURE_TIMEOUT_HZ);
+	if (!wait_for_completion_timeout(&ab->reconfigure_complete,
+					 ATH11K_RECONFIGURE_TIMEOUT_HZ))
+		return -ETIMEDOUT;
+
+	/* It also completes when the reset gives up */
+	if (test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags))
+		return -ESHUTDOWN;
+
+	return 0;
+}
+
+/* mac80211 closes the interfaces after this, and does not wake the queues */
+static void ath11k_mac_restart_failed(struct ath11k *ar)
+{
+	struct ath11k_base *ab = ar->ab;
+
+	ieee80211_wake_queues(ar->hw);
+	if (ab->is_reset)
+		ath11k_core_reset_done(ab, false);
 }
 
 static int ath11k_mac_op_start(struct ieee80211_hw *hw)
@@ -6629,6 +6646,7 @@ static int ath11k_mac_op_start(struct ieee80211_hw *hw)
 	struct ath11k *ar = hw->priv;
 	struct ath11k_base *ab = ar->ab;
 	struct ath11k_pdev *pdev = ar->pdev;
+	bool restarting = ar->state == ATH11K_STATE_RESTARTING;
 	int ret;
 
 	if (ath11k_ftm_mode) {
@@ -6637,6 +6655,28 @@ static int ath11k_mac_op_start(struct ieee80211_hw *hw)
 	}
 
 	ath11k_mac_drain_tx(ar);
+
+	/* The reset needs conf_mutex if it has to be done again */
+	if (restarting) {
+		ret = ath11k_mac_wait_reconfigure(ab);
+		if (ret) {
+			ath11k_warn(ab, "firmware did not restart: %d\n", ret);
+
+			mutex_lock(&ar->conf_mutex);
+			ar->state = ATH11K_STATE_OFF;
+			mutex_unlock(&ar->conf_mutex);
+
+			ath11k_mac_restart_failed(ar);
+			return ret;
+		}
+	} else if (ar->state == ATH11K_STATE_OFF &&
+		   wait_on_bit_timeout(&ab->dev_flags, ATH11K_FLAG_RECOVERY,
+				       TASK_UNINTERRUPTIBLE,
+				       ATH11K_RECONFIGURE_TIMEOUT_HZ)) {
+		ath11k_warn(ab, "firmware is not running\n");
+		return -ESHUTDOWN;
+	}
+
 	mutex_lock(&ar->conf_mutex);
 
 	switch (ar->state) {
@@ -6645,7 +6685,6 @@ static int ath11k_mac_op_start(struct ieee80211_hw *hw)
 		break;
 	case ATH11K_STATE_RESTARTING:
 		ar->state = ATH11K_STATE_RESTARTED;
-		ath11k_mac_wait_reconfigure(ab);
 		break;
 	case ATH11K_STATE_RESTARTED:
 	case ATH11K_STATE_WEDGED:
@@ -6754,6 +6793,9 @@ static int ath11k_mac_op_start(struct ieee80211_hw *hw)
 err:
 	ar->state = ATH11K_STATE_OFF;
 	mutex_unlock(&ar->conf_mutex);
+
+	if (restarting)
+		ath11k_mac_restart_failed(ar);
 
 	return ret;
 }

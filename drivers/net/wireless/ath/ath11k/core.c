@@ -2280,7 +2280,9 @@ static int ath11k_core_start(struct ath11k_base *ab)
 err_reo_cleanup:
 	ath11k_dp_pdev_reo_cleanup(ab);
 err_mac_destroy:
-	ath11k_mac_destroy(ab);
+	/* mac80211 still uses it during a recovery */
+	if (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))
+		ath11k_mac_destroy(ab);
 err_hif_stop:
 	ath11k_hif_stop(ab);
 err_wmi_detach:
@@ -2386,7 +2388,8 @@ int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab)
 
 err_core_stop:
 	ath11k_core_stop(ab);
-	ath11k_mac_destroy(ab);
+	if (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))
+		ath11k_mac_destroy(ab);
 err_dp_free:
 	ath11k_dp_free(ab);
 	mutex_unlock(&ab->core_lock);
@@ -2420,16 +2423,15 @@ static int ath11k_core_reconfigure_on_crash(struct ath11k_base *ab)
 	clear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 
 	ret = ath11k_core_qmi_firmware_ready(ab);
-	if (ret)
-		goto err_hal_srng_deinit;
+	if (ret) {
+		/* Keep the HAL for the next recovery, but let nobody use it */
+		set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+		return ret;
+	}
 
-	clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+	clear_and_wake_up_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
 
 	return 0;
-
-err_hal_srng_deinit:
-	ath11k_hal_srng_deinit(ab);
-	return ret;
 }
 
 void ath11k_core_halt(struct ath11k *ar)
@@ -2595,7 +2597,7 @@ static bool ath11k_core_radio_restarting(struct ath11k_base *ab)
 }
 
 /* mac80211 only completes the reset of a radio that was running */
-static void ath11k_core_reset_done(struct ath11k_base *ab, bool success)
+void ath11k_core_reset_done(struct ath11k_base *ab, bool success)
 {
 	ab->is_reset = false;
 	atomic_dec(&ab->reset_count);
@@ -2615,6 +2617,13 @@ static void ath11k_core_restart(struct work_struct *work)
 	ret = ath11k_core_reconfigure_on_crash(ab);
 	if (ret) {
 		ath11k_err(ab, "failed to reconfigure driver on crash recovery\n");
+
+		/* Try again, unless a crash has already started that */
+		spin_lock_bh(&ab->base_lock);
+		if (!test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags) &&
+		    !work_busy(&ab->reset_work))
+			queue_work(ab->workqueue_aux, &ab->reset_work);
+		spin_unlock_bh(&ab->base_lock);
 		return;
 	}
 
@@ -2636,6 +2645,7 @@ static void ath11k_core_reset(struct work_struct *work)
 	struct ath11k_base *ab = container_of(work, struct ath11k_base, reset_work);
 	bool fw_lost = test_bit(ATH11K_FLAG_FW_LOST, &ab->dev_flags);
 	int reset_count, fail_cont_count, ret, i;
+	bool retry = false;
 	long time_left;
 
 	if (!(test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))) {
@@ -2651,9 +2661,18 @@ static void ath11k_core_reset(struct work_struct *work)
 	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FINAL ||
 	    (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FIRST &&
 	     time_before(jiffies, ab->reset_fail_timeout))) {
+		ath11k_err(ab, "giving up after %d failed resets\n", fail_cont_count);
+
+		/* ATH11K_FLAG_RECOVERY tells mac80211 that it failed */
+		if (ab->is_reset && !ath11k_core_radio_restarting(ab))
+			ath11k_core_reset_done(ab, false);
+		else
+			complete_all(&ab->reconfigure_complete);
 		__pm_relax(ab->recovery_ws);
 		return;
 	}
+
+	__pm_wakeup_event(ab->recovery_ws, ATH11K_RECOVERY_AWAKE_MS);
 
 	if (fw_lost) {
 		for (i = 0; i < ATH11K_RECOVERY_LINK_TRIES; i++) {
@@ -2668,6 +2687,7 @@ static void ath11k_core_reset(struct work_struct *work)
 		/* Leave the rest alone. The next suspend retrains the link. */
 		if (ret) {
 			ath11k_warn(ab, "failed to recover device: %d\n", ret);
+			complete_all(&ab->reconfigure_complete);
 			__pm_relax(ab->recovery_ws);
 			return;
 		}
@@ -2675,7 +2695,21 @@ static void ath11k_core_reset(struct work_struct *work)
 
 	reset_count = atomic_inc_return(&ab->reset_count);
 
-	if (reset_count > 1) {
+	if (reset_count > 1 && test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags)) {
+		/* The new firmware did not come up, so the previous reset will
+		 * not complete. Do it again, while mac80211 still waits.
+		 */
+		ath11k_warn(ab, "firmware failed to restart, trying again\n");
+
+		/* It may still be waiting for the dead firmware */
+		flush_work(&ab->restart_work);
+
+		retry = true;
+		atomic_set(&ab->reset_count, 1);
+		atomic_inc(&ab->fail_cont_count);
+		ab->reset_fail_timeout = jiffies + ATH11K_RESET_FAIL_TIMEOUT_HZ;
+		__pm_wakeup_event(ab->recovery_ws, ATH11K_RECOVERY_AWAKE_MS);
+	} else if (reset_count > 1) {
 		/* Sometimes it happened another reset worker before the previous one
 		 * completed, then the second reset worker will destroy the previous one,
 		 * thus below is to avoid that.
@@ -2689,20 +2723,25 @@ static void ath11k_core_reset(struct work_struct *work)
 		if (time_left) {
 			ath11k_dbg(ab, ATH11K_DBG_BOOT, "to skip reset\n");
 			atomic_dec(&ab->reset_count);
+			__pm_relax(ab->recovery_ws);
 			return;
 		}
 
 		ab->reset_fail_timeout = jiffies + ATH11K_RESET_FAIL_TIMEOUT_HZ;
 		/* Record the continuous recovery fail count when recovery failed*/
 		atomic_inc(&ab->fail_cont_count);
+		__pm_wakeup_event(ab->recovery_ws, ATH11K_RECOVERY_AWAKE_MS);
 	}
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset starting\n");
 
 	ab->is_reset = true;
+	set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
 	atomic_set(&ab->recovery_count, 0);
-	reinit_completion(&ab->recovery_start);
-	atomic_set(&ab->recovery_start_count, 0);
+	if (!retry) {
+		reinit_completion(&ab->recovery_start);
+		atomic_set(&ab->recovery_start_count, 0);
+	}
 
 	/* There is no crash to dump if the firmware is gone */
 	if (!fw_lost)
@@ -2714,16 +2753,15 @@ static void ath11k_core_reset(struct work_struct *work)
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "waiting recovery start...\n");
 
-	if (ath11k_core_radio_restarting(ab))
+	if (!retry && ath11k_core_radio_restarting(ab))
 		wait_for_completion_timeout(&ab->recovery_start,
 					    ATH11K_RECOVER_START_TIMEOUT_HZ);
 
 	ath11k_hif_power_down(ab, false);
 	ret = ath11k_hif_power_up(ab);
-	if (ret && fw_lost) {
-		ath11k_warn(ab, "failed to restart lost firmware: %d\n", ret);
-		ath11k_core_reset_done(ab, false);
-		__pm_relax(ab->recovery_ws);
+	if (ret) {
+		ath11k_warn(ab, "failed to power up: %d\n", ret);
+		queue_work(ab->workqueue_aux, &ab->reset_work);
 		return;
 	}
 

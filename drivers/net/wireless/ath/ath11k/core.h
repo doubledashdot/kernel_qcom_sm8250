@@ -68,7 +68,7 @@ extern bool ath11k_ftm_mode;
 #define ATH11K_RESET_MAX_FAIL_COUNT_FIRST 3
 #define ATH11K_RESET_MAX_FAIL_COUNT_FINAL 5
 #define ATH11K_RESET_FAIL_TIMEOUT_HZ (20 * HZ)
-#define ATH11K_RECONFIGURE_TIMEOUT_HZ (10 * HZ)
+#define ATH11K_RECONFIGURE_TIMEOUT_HZ (25 * HZ)
 #define ATH11K_RECOVER_START_TIMEOUT_HZ (20 * HZ)
 #define ATH11K_RECOVERY_AWAKE_MS 10000
 #define ATH11K_RECOVERY_LINK_TRIES 3
@@ -1377,5 +1377,6 @@ static inline const char *ath11k_bus_str(enum ath11k_bus bus)
 
 void ath11k_core_pm_notifier_unregister(struct ath11k_base *ab);
 void ath11k_core_fw_lost(struct ath11k_base *ab);
+void ath11k_core_reset_done(struct ath11k_base *ab, bool success);
 
 #endif /* _CORE_H_ */
