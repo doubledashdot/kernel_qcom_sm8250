@@ -226,5 +226,6 @@ void ath11k_thermal_unregister(struct ath11k_base *ab)
 
 		sysfs_remove_link(&ar->hw->wiphy->dev.kobj, "cooling_device");
 		thermal_cooling_device_unregister(ar->thermal.cdev);
+		ar->thermal.cdev = NULL;
 	}
 }
