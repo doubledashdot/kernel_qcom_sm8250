@@ -1417,6 +1417,45 @@ static int cs35l41_runtime_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * The chip keeps its registers in hibernation, but regcache_sync() takes them
+ * for reset and skips those that have their default value in the cache. Write
+ * what a control can change to the default while the chip sleeps, otherwise it
+ * stays muted if the volume returns to 0 dB in that time.
+ */
+static const unsigned int cs35l41_ctl_regs[] = {
+	CS35L41_DAC_PCM1_SRC,
+	CS35L41_ASP_TX1_SRC,
+	CS35L41_ASP_TX2_SRC,
+	CS35L41_ASP_TX3_SRC,
+	CS35L41_ASP_TX4_SRC,
+	CS35L41_DSP1_RX1_SRC,
+	CS35L41_DSP1_RX2_SRC,
+	CS35L41_AMP_DIG_VOL_CTRL,
+	CS35L41_NG_CFG,
+	CS35L41_AMP_GAIN_CTRL,
+	CS35L41_MIXER_NGATE_CH1_CFG,
+	CS35L41_MIXER_NGATE_CH2_CFG,
+};
+
+static int cs35l41_sync_ctl_regs(struct regmap *regmap)
+{
+	unsigned int val;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(cs35l41_ctl_regs); i++) {
+		ret = regmap_read(regmap, cs35l41_ctl_regs[i], &val);
+		if (ret)
+			return ret;
+
+		ret = regmap_write(regmap, cs35l41_ctl_regs[i], val);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int cs35l41_runtime_resume(struct device *dev)
 {
 	struct cs35l41_private *cs35l41 = dev_get_drvdata(dev);
@@ -1436,6 +1475,8 @@ static int cs35l41_runtime_resume(struct device *dev)
 	/* Test key needs to be unlocked to allow the OTP settings to re-apply */
 	cs35l41_test_key_unlock(cs35l41->dev, cs35l41->regmap);
 	ret = regcache_sync(cs35l41->regmap);
+	if (!ret)
+		ret = cs35l41_sync_ctl_regs(cs35l41->regmap);
 	cs35l41_test_key_lock(cs35l41->dev, cs35l41->regmap);
 
 	wm_adsp_hibernate(&cs35l41->dsp, false);
