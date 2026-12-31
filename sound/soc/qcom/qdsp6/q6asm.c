@@ -3,6 +3,7 @@
 // Copyright (c) 2018, Linaro Limited
 
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <linux/completion.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
 #include <linux/module.h>
@@ -29,15 +30,18 @@
 #define ASM_DATA_CMD_EOS			0x00010BDB
 #define ASM_DATA_EVENT_RENDERED_EOS		0x00010C1C
 #define ASM_NULL_POPP_TOPOLOGY			0x00010C68
+#define ASM_EFFECTS_POPP_TOPOLOGY		0x1000FFFF
 #define ASM_STREAM_CMD_FLUSH_READBUFS		0x00010C09
 #define ASM_STREAM_CMD_SET_ENCDEC_PARAM		0x00010C10
 #define ASM_STREAM_POSTPROC_TOPO_ID_NONE	0x00010C68
 #define ASM_CMD_SHARED_MEM_MAP_REGIONS		0x00010D92
 #define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00010D93
 #define ASM_CMD_SHARED_MEM_UNMAP_REGIONS	0x00010D94
+#define ASM_CMD_ADD_TOPOLOGIES			0x00010DBE
 #define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2	0x00010D98
 #define ASM_DATA_EVENT_WRITE_DONE_V2		0x00010D99
 #define ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2	0x00010DA3
+#define ASM_STREAM_CMD_SET_PP_PARAMS_V2		0x00010DA1
 #define ASM_SESSION_CMD_RUN_V2			0x00010DAA
 #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2	0x00010DA5
 #define ASM_MEDIA_FMT_MP3			0x00010BE9
@@ -261,6 +265,87 @@ struct q6asm {
 	struct audio_client *session[MAX_SESSIONS + 1];
 };
 
+#define ASM_MODULE_ID_VOL_CTRL			0x00010BFE
+#define ASM_MODULE_ID_VOL_CTRL2			0x00010910
+#define MTMX_MODULE_ID_DEFAULT_CHMIXER		0x00010341
+#define AUDPROC_MODULE_ID_RESAMPLER		0x00010719
+#define AUDPROC_MODULE_ID_BASS_BOOST		0x000108A1
+#define AUDPROC_MODULE_ID_VIRTUALIZER		0x000108A5
+#define AUDPROC_MODULE_ID_REVERB		0x000108AA
+#define AUDPROC_MODULE_ID_PBE			0x00010C2A
+#define AUDPROC_MODULE_ID_POPLESS_EQUALIZER	0x000108BA
+#define AUDPROC_PARAM_ID_EQ_ENABLE		0x000108BB
+#define AUDPROC_PARAM_ID_EQ_CONFIG		0x000108BC
+
+#define ASM_EQ_PREGAIN_UNITY			BIT(27)	/* Q27 */
+#define ASM_EQ_PRESET_CUSTOM			18
+#define ASM_EQ_FILTER_BAND_BOOST		5
+
+struct asm_cmd_add_topologies {
+	__le32 payload_addr_lsw;
+	__le32 payload_addr_msw;
+	__le32 mem_map_handle;
+	__le32 payload_size;
+} __packed;
+
+#define ASM_TOPOLOGY_MAX_MODULES		16
+
+struct asm_topology_module {
+	__le32 module_id;
+	__le32 reserved[5];	/* refused unless zero */
+} __packed;
+
+struct asm_topology {
+	__le32 topology_id;
+	__le32 num_modules;
+	struct asm_topology_module modules[ASM_TOPOLOGY_MAX_MODULES];
+} __packed;
+
+struct asm_topologies {
+	__le32 num_topologies;
+	struct asm_topology topologies[];
+} __packed;
+
+/* The chain that vendor calibration files give the DSP for its effects */
+static const u32 asm_effects_modules[] = {
+	AUDPROC_MODULE_ID_RESAMPLER,
+	ASM_MODULE_ID_VOL_CTRL,
+	AUDPROC_MODULE_ID_POPLESS_EQUALIZER,
+	AUDPROC_MODULE_ID_VIRTUALIZER,
+	MTMX_MODULE_ID_DEFAULT_CHMIXER,
+	AUDPROC_MODULE_ID_REVERB,
+	AUDPROC_MODULE_ID_BASS_BOOST,
+	AUDPROC_MODULE_ID_PBE,
+	ASM_MODULE_ID_VOL_CTRL2,
+};
+
+struct asm_stream_cmd_set_pp_params_v2 {
+	__le32 data_payload_addr_lsw;
+	__le32 data_payload_addr_msw;
+	__le32 mem_map_handle;
+	__le32 data_payload_size;
+	/* One parameter, sent in band */
+	__le32 module_id;
+	__le32 param_id;
+	__le32 param_size;
+	u8 param_data[];
+} __packed;
+
+struct asm_eq_band_config {
+	__le32 filter_type;
+	__le32 freq_millihertz;
+	__le32 gain_millibels;
+	__le32 quality_factor;
+	__le32 band_idx;
+} __packed;
+
+struct asm_eq_config {
+	__le32 eq_pregain;
+	__le32 preset_id;
+	__le32 num_bands;
+	struct asm_eq_band_config bands[];
+} __packed;
+
 struct audio_client {
 	int session;
 	q6asm_cb cb;
@@ -274,6 +359,8 @@ struct audio_client {
 	struct audio_port_data port[2];
 	wait_queue_head_t cmd_wait;
 	struct aprv2_ibasic_rsp_result_t result;
+	struct completion pp_done;
+	uint32_t pp_status;
 	int perf_mode;
 	struct q6asm *q6asm;
 	struct device *dev;
@@ -540,6 +627,72 @@ int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
 }
 EXPORT_SYMBOL_GPL(q6asm_map_memory_regions);
 
+/**
+ * q6asm_add_effects_topology() - Give the DSP its post-processing chain
+ *
+ * The DSP keeps the chain until it restarts, so this is needed once, before
+ * the first stream that is opened with post-processing.
+ *
+ * @ac: audio client pointer, with no memory mapped for playback yet
+ * @buf: Q6ASM_TOPOLOGY_BUF_SIZE bytes that the DSP can read
+ * @phys: address of @buf for the DSP
+ *
+ * Return: Will be an negative value on error or zero on success
+ */
+int q6asm_add_effects_topology(struct audio_client *ac, void *buf,
+			       phys_addr_t phys)
+{
+	struct q6asm *a = dev_get_drvdata(ac->dev->parent);
+	int pkt_size = APR_HDR_SIZE + sizeof(struct asm_cmd_add_topologies);
+	struct asm_cmd_add_topologies *cmd;
+	struct asm_topologies *top = buf;
+	size_t size = struct_size(top, topologies, 1);
+	struct apr_pkt *pkt;
+	int i, rc, err;
+
+	BUILD_BUG_ON(ARRAY_SIZE(asm_effects_modules) > ASM_TOPOLOGY_MAX_MODULES);
+	BUILD_BUG_ON(sizeof(*top) + sizeof(struct asm_topology) >
+		     Q6ASM_TOPOLOGY_BUF_SIZE);
+
+	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	memset(buf, 0, Q6ASM_TOPOLOGY_BUF_SIZE);
+	top->num_topologies = cpu_to_le32(1);
+	top->topologies[0].topology_id = cpu_to_le32(ASM_EFFECTS_POPP_TOPOLOGY);
+	top->topologies[0].num_modules =
+		cpu_to_le32(ARRAY_SIZE(asm_effects_modules));
+	for (i = 0; i < ARRAY_SIZE(asm_effects_modules); i++)
+		top->topologies[0].modules[i].module_id =
+			cpu_to_le32(asm_effects_modules[i]);
+
+	rc = q6asm_map_memory_regions(SNDRV_PCM_STREAM_PLAYBACK, ac, phys,
+				      Q6ASM_TOPOLOGY_BUF_SIZE, 1);
+	if (rc < 0)
+		return rc;
+
+	pkt = p;
+	cmd = p + APR_HDR_SIZE;
+	pkt->hdr.hdr_field = APR_SEQ_CMD_HDR_FIELD;
+	pkt->hdr.pkt_size = pkt_size;
+	pkt->hdr.token = (ac->session << 8) | SNDRV_PCM_STREAM_PLAYBACK;
+	pkt->hdr.opcode = ASM_CMD_ADD_TOPOLOGIES;
+	cmd->payload_addr_lsw = cpu_to_le32(lower_32_bits(phys));
+	cmd->payload_addr_msw = cpu_to_le32(upper_32_bits(phys));
+	cmd->mem_map_handle =
+		cpu_to_le32(ac->port[SNDRV_PCM_STREAM_PLAYBACK].mem_map_handle);
+	cmd->payload_size = cpu_to_le32(size);
+
+	rc = q6asm_apr_send_session_pkt(a, ac, pkt, 0);
+	err = q6asm_unmap_memory_regions(SNDRV_PCM_STREAM_PLAYBACK, ac);
+	if (rc >= 0)
+		rc = err;
+
+	return rc < 0 ? rc : 0;
+}
+EXPORT_SYMBOL_GPL(q6asm_add_effects_topology);
+
 static void q6asm_audio_client_release(struct kref *ref)
 {
 	struct audio_client *ac;
@@ -654,6 +807,14 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 				goto done;
 			}
 			break;
+		case ASM_STREAM_CMD_SET_PP_PARAMS_V2:
+			/*
+			 * Sent while the stream runs, so keep the result apart
+			 * from that of a run or pause sent without waiting.
+			 */
+			ac->pp_status = result->status;
+			complete(&ac->pp_done);
+			goto done;
 		case ASM_DATA_CMD_EOS:
 		case ASM_DATA_CMD_READ_V2:
 		case ASM_DATA_CMD_WRITE_V2:
@@ -777,6 +938,7 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 		switch (result->opcode) {
 		case ASM_CMD_SHARED_MEM_MAP_REGIONS:
 		case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
+		case ASM_CMD_ADD_TOPOLOGIES:
 			ac->result = *result;
 			wake_up(&a->mem_wait);
 			break;
@@ -870,6 +1032,7 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	kref_init(&ac->refcount);
 
 	init_waitqueue_head(&ac->cmd_wait);
+	init_completion(&ac->pp_done);
 	mutex_init(&ac->cmd_lock);
 	spin_lock_init(&ac->lock);
 
@@ -920,12 +1083,13 @@ err:
  * @codec_profile: compressed format profile
  * @bits_per_sample: bits per sample
  * @is_gapless: flag to indicate if this is a gapless stream
+ * @postproc: run the chain of q6asm_add_effects_topology() on the stream
  *
  * Return: Will be an negative value on error or zero on success
  */
 int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 		     uint32_t format, u32 codec_profile,
-		     uint16_t bits_per_sample, bool is_gapless)
+		     uint16_t bits_per_sample, bool is_gapless, bool postproc)
 {
 	struct asm_stream_cmd_open_write_v3 *open;
 	struct apr_pkt *pkt;
@@ -948,7 +1112,8 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 	/* source endpoint : matrix */
 	open->sink_endpointype = ASM_END_POINT_DEVICE_MATRIX;
 	open->bits_per_sample = bits_per_sample;
-	open->postprocopo_id = ASM_NULL_POPP_TOPOLOGY;
+	open->postprocopo_id = postproc ? ASM_EFFECTS_POPP_TOPOLOGY :
+					  ASM_NULL_POPP_TOPOLOGY;
 
 	switch (format) {
 	case SND_AUDIOCODEC_MP3:
@@ -1000,6 +1165,115 @@ err:
 	return rc;
 }
 EXPORT_SYMBOL_GPL(q6asm_open_write);
+
+static int q6asm_set_pp_param(struct audio_client *ac, uint32_t stream_id,
+			      uint32_t module_id, uint32_t param_id,
+			      const void *data, uint32_t size)
+{
+	struct asm_stream_cmd_set_pp_params_v2 *cmd;
+	int pkt_size = APR_HDR_SIZE + sizeof(*cmd) + size;
+	struct apr_pkt *pkt;
+	int rc;
+
+	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	pkt = p;
+	cmd = p + APR_HDR_SIZE;
+	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, true, stream_id);
+
+	pkt->hdr.opcode = ASM_STREAM_CMD_SET_PP_PARAMS_V2;
+	cmd->data_payload_size = cpu_to_le32(sizeof(*cmd) -
+			offsetof(typeof(*cmd), module_id) + size);
+	cmd->module_id = cpu_to_le32(module_id);
+	cmd->param_id = cpu_to_le32(param_id);
+	cmd->param_size = cpu_to_le32(size);
+	memcpy(cmd->param_data, data, size);
+
+	guard(mutex)(&ac->cmd_lock);
+	reinit_completion(&ac->pp_done);
+
+	rc = apr_send_pkt(ac->adev, pkt);
+	if (rc < 0)
+		return rc;
+
+	if (!wait_for_completion_timeout(&ac->pp_done, 5 * HZ)) {
+		dev_err(ac->dev, "setting parameter 0x%x timed out\n", param_id);
+		return -ETIMEDOUT;
+	}
+
+	if (ac->pp_status) {
+		dev_err(ac->dev, "DSP refused parameter 0x%x: 0x%x\n", param_id,
+			ac->pp_status);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/**
+ * q6asm_set_eq_enable() - Turn the equalizer of a stream on or off
+ *
+ * @ac: audio client pointer
+ * @stream_id: stream id, opened for writing with post-processing
+ * @enable: true to turn it on
+ *
+ * Return: Will be an negative value on error or zero on success
+ */
+int q6asm_set_eq_enable(struct audio_client *ac, uint32_t stream_id,
+			bool enable)
+{
+	__le32 val = cpu_to_le32(enable);
+
+	return q6asm_set_pp_param(ac, stream_id,
+				  AUDPROC_MODULE_ID_POPLESS_EQUALIZER,
+				  AUDPROC_PARAM_ID_EQ_ENABLE, &val, sizeof(val));
+}
+EXPORT_SYMBOL_GPL(q6asm_set_eq_enable);
+
+/**
+ * q6asm_set_eq_bands() - Set the bands of the equalizer of a stream
+ *
+ * @ac: audio client pointer
+ * @stream_id: stream id, opened for writing with post-processing
+ * @bands: frequency, gain and quality factor of each band
+ * @num_bands: number of bands, at most Q6ASM_EQ_MAX_BANDS
+ *
+ * Return: Will be an negative value on error or zero on success
+ */
+int q6asm_set_eq_bands(struct audio_client *ac, uint32_t stream_id,
+		       const struct q6asm_eq_band *bands,
+		       unsigned int num_bands)
+{
+	struct asm_eq_config *cfg;
+	int i, size = struct_size(cfg, bands, num_bands);
+
+	if (!num_bands || num_bands > Q6ASM_EQ_MAX_BANDS)
+		return -EINVAL;
+
+	void *p __free(kfree) = kzalloc(size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	cfg = p;
+	cfg->eq_pregain = cpu_to_le32(ASM_EQ_PREGAIN_UNITY);
+	cfg->preset_id = cpu_to_le32(ASM_EQ_PRESET_CUSTOM);
+	cfg->num_bands = cpu_to_le32(num_bands);
+
+	for (i = 0; i < num_bands; i++) {
+		cfg->bands[i].filter_type = cpu_to_le32(ASM_EQ_FILTER_BAND_BOOST);
+		cfg->bands[i].freq_millihertz = cpu_to_le32(bands[i].freq_mhz);
+		cfg->bands[i].gain_millibels = cpu_to_le32(bands[i].gain_mb);
+		cfg->bands[i].quality_factor = cpu_to_le32(bands[i].q_factor);
+		cfg->bands[i].band_idx = cpu_to_le32(i);
+	}
+
+	return q6asm_set_pp_param(ac, stream_id,
+				  AUDPROC_MODULE_ID_POPLESS_EQUALIZER,
+				  AUDPROC_PARAM_ID_EQ_CONFIG, cfg, size);
+}
+EXPORT_SYMBOL_GPL(q6asm_set_eq_bands);
 
 static int __q6asm_run(struct audio_client *ac, uint32_t stream_id,
 		       uint32_t flags, uint32_t msw_ts, uint32_t lsw_ts,

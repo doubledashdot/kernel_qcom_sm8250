@@ -3,7 +3,10 @@
 // Copyright (c) 2018, Linaro Limited
 
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <linux/cleanup.h>
 #include <linux/init.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -12,6 +15,7 @@
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
+#include <sound/control.h>
 #include <linux/spinlock.h>
 #include <sound/compress_driver.h>
 #include <asm/div64.h>
@@ -39,6 +43,11 @@
 #define COMPR_PLAYBACK_MAX_FRAGMENT_SIZE (128 * 1024)
 #define COMPR_PLAYBACK_MIN_NUM_FRAGMENTS (4)
 #define COMPR_PLAYBACK_MAX_NUM_FRAGMENTS (16 * 4)
+
+/* The SM8250 DSP firmware refuses more or fewer bands than these */
+#define EQ_NUM_BANDS		5
+#define EQ_Q_FACTOR		BIT(8)	/* 1.0 in Q8 */
+#define EQ_MAX_GAIN_MB		1500
 
 #define ALAC_CH_LAYOUT_MONO   ((101 << 16) | 1)
 #define ALAC_CH_LAYOUT_STEREO ((101 << 16) | 2)
@@ -74,12 +83,23 @@ struct q6asm_dai_rtd {
 	uint32_t initial_samples_drop;
 	uint32_t trailing_samples_drop;
 	bool notify_on_drain;
+	struct list_head pp_node; /* in pp_streams while it can be equalized */
 };
 
 struct q6asm_dai_data {
 	struct snd_soc_dai_driver *dais;
 	int num_dais;
 	long long int sid;
+	struct mutex pp_lock; /* protects the fields below */
+	struct list_head pp_streams;
+	bool postproc;
+	bool topology_added;
+	bool eq_enable;
+	int eq_gain_mb[EQ_NUM_BANDS];
+};
+
+static const u32 q6asm_eq_freq_mhz[EQ_NUM_BANDS] = {
+	60000, 230000, 910000, 3600000, 14000000,
 };
 
 static const struct snd_pcm_hardware q6asm_dai_hardware_capture = {
@@ -201,6 +221,77 @@ static void event_handler(uint32_t opcode, uint32_t token,
 	}
 }
 
+/* Whether to open a stream with the post-processing chain */
+static bool q6asm_dai_use_postproc(struct device *dev,
+				   struct q6asm_dai_data *pdata,
+				   struct q6asm_dai_rtd *prtd)
+{
+	dma_addr_t dma;
+	void *buf;
+	int ret;
+
+	guard(mutex)(&pdata->pp_lock);
+
+	if (!pdata->postproc || pdata->topology_added)
+		return pdata->postproc;
+
+	buf = dma_alloc_coherent(dev, Q6ASM_TOPOLOGY_BUF_SIZE, &dma, GFP_KERNEL);
+	if (!buf)
+		return false;
+
+	ret = q6asm_add_effects_topology(prtd->audio_client, buf,
+					 pdata->sid < 0 ? dma :
+					 dma | (pdata->sid << 32));
+	dma_free_coherent(dev, Q6ASM_TOPOLOGY_BUF_SIZE, buf, dma);
+	if (ret) {
+		dev_err(dev, "no post-processing, the DSP refused it: %d\n", ret);
+		return false;
+	}
+
+	pdata->topology_added = true;
+
+	return true;
+}
+
+/* Called with pp_lock held */
+static int q6asm_dai_set_eq_bands(struct q6asm_dai_data *pdata,
+				  struct q6asm_dai_rtd *prtd)
+{
+	struct q6asm_eq_band bands[EQ_NUM_BANDS];
+	int i;
+
+	for (i = 0; i < EQ_NUM_BANDS; i++) {
+		bands[i].freq_mhz = q6asm_eq_freq_mhz[i];
+		bands[i].gain_mb = pdata->eq_gain_mb[i];
+		bands[i].q_factor = EQ_Q_FACTOR;
+	}
+
+	return q6asm_set_eq_bands(prtd->audio_client, prtd->stream_id, bands,
+				  EQ_NUM_BANDS);
+}
+
+static void q6asm_dai_pp_start(struct q6asm_dai_data *pdata,
+			       struct q6asm_dai_rtd *prtd)
+{
+	guard(mutex)(&pdata->pp_lock);
+
+	/* A stream without its equalizer still plays, errors are logged */
+	if (pdata->eq_enable) {
+		q6asm_dai_set_eq_bands(pdata, prtd);
+		q6asm_set_eq_enable(prtd->audio_client, prtd->stream_id, true);
+	}
+
+	list_add_tail(&prtd->pp_node, &pdata->pp_streams);
+}
+
+static void q6asm_dai_pp_stop(struct q6asm_dai_data *pdata,
+			      struct q6asm_dai_rtd *prtd)
+{
+	guard(mutex)(&pdata->pp_lock);
+
+	list_del_init(&prtd->pp_node);
+}
+
 static int q6asm_dai_prepare(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream)
 {
@@ -209,6 +300,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	struct q6asm_dai_data *pdata;
 	struct device *dev = component->dev;
+	bool postproc = false;
 	int ret, i;
 
 	pdata = snd_soc_component_get_drvdata(component);
@@ -224,6 +316,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
 	/* rate and channels are sent to audio driver */
 	if (prtd->state == Q6ASM_STREAM_RUNNING) {
+		q6asm_dai_pp_stop(pdata, prtd);
 		/* clear the previous setup if any  */
 		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
 		if (ret < 0) {
@@ -246,6 +339,9 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	/* ALSA resets appl_ptr for every prepare, including xrun recovery. */
 	prtd->queue_ptr = 0;
 
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		postproc = q6asm_dai_use_postproc(dev, pdata, prtd);
+
 	ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
 				       prtd->phys,
 				       (prtd->pcm_size / prtd->periods),
@@ -260,7 +356,8 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		ret = q6asm_open_write(prtd->audio_client, prtd->stream_id,
 				       FORMAT_LINEAR_PCM,
-				       0, prtd->bits_per_sample, false);
+				       0, prtd->bits_per_sample, false,
+				       postproc);
 	} else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
 		ret = q6asm_open_read(prtd->audio_client, prtd->stream_id,
 				      FORMAT_LINEAR_PCM,
@@ -301,6 +398,9 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 		dev_info(dev, "%s: CMD Format block failed\n", __func__);
 	else
 		prtd->state = Q6ASM_STREAM_RUNNING;
+
+	if (postproc && prtd->state == Q6ASM_STREAM_RUNNING)
+		q6asm_dai_pp_start(pdata, prtd);
 
 	return ret;
 
@@ -390,6 +490,7 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	if (prtd == NULL)
 		return -ENOMEM;
 
+	INIT_LIST_HEAD(&prtd->pp_node);
 	prtd->substream = substream;
 	prtd->audio_client = q6asm_audio_client_alloc(dev,
 				(q6asm_cb)event_handler, prtd, stream_id,
@@ -462,9 +563,11 @@ static int q6asm_dai_close(struct snd_soc_component *component,
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct snd_soc_pcm_runtime *soc_prtd = snd_soc_substream_to_rtd(substream);
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 
 	if (prtd->audio_client) {
+		q6asm_dai_pp_stop(pdata, prtd);
 		if (prtd->state == Q6ASM_STREAM_RUNNING) {
 			q6asm_cmd(prtd->audio_client, prtd->stream_id,
 				  CMD_CLOSE);
@@ -911,7 +1014,7 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 	if (dir == SND_COMPRESS_PLAYBACK) {
 		ret = q6asm_open_write(prtd->audio_client, prtd->stream_id, params->codec.id,
 				params->codec.profile, prtd->bits_per_sample,
-				true);
+				true, false);
 
 		if (ret < 0) {
 			dev_err(dev, "q6asm_open_write failed\n");
@@ -978,7 +1081,7 @@ static int q6asm_dai_compr_set_metadata(struct snd_soc_component *component,
 					       prtd->codec.id,
 					       prtd->codec.profile,
 					       prtd->bits_per_sample,
-				       true);
+				       true, false);
 			if (ret < 0) {
 				dev_err(component->dev, "q6asm_open_write failed\n");
 				return ret;
@@ -1222,6 +1325,144 @@ static const struct snd_soc_dapm_widget q6asm_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_OUT("MM_UL8", "MultiMedia8 Capture", 0, SND_SOC_NOPM, 0, 0),
 };
 
+static struct q6asm_dai_data *q6asm_dai_kcontrol_data(struct snd_kcontrol *kc)
+{
+	return snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
+}
+
+static int q6asm_dai_postproc_get(struct snd_kcontrol *kc,
+				  struct snd_ctl_elem_value *uc)
+{
+	struct q6asm_dai_data *pdata = q6asm_dai_kcontrol_data(kc);
+
+	guard(mutex)(&pdata->pp_lock);
+	uc->value.integer.value[0] = pdata->postproc;
+
+	return 0;
+}
+
+static int q6asm_dai_postproc_put(struct snd_kcontrol *kc,
+				  struct snd_ctl_elem_value *uc)
+{
+	struct q6asm_dai_data *pdata = q6asm_dai_kcontrol_data(kc);
+	bool val = uc->value.integer.value[0];
+
+	guard(mutex)(&pdata->pp_lock);
+	if (pdata->postproc == val)
+		return 0;
+
+	/* The chain is chosen when a stream opens, open ones keep theirs */
+	pdata->postproc = val;
+
+	return 1;
+}
+
+static int q6asm_dai_eq_enable_get(struct snd_kcontrol *kc,
+				   struct snd_ctl_elem_value *uc)
+{
+	struct q6asm_dai_data *pdata = q6asm_dai_kcontrol_data(kc);
+
+	guard(mutex)(&pdata->pp_lock);
+	uc->value.integer.value[0] = pdata->eq_enable;
+
+	return 0;
+}
+
+static int q6asm_dai_eq_enable_put(struct snd_kcontrol *kc,
+				   struct snd_ctl_elem_value *uc)
+{
+	struct q6asm_dai_data *pdata = q6asm_dai_kcontrol_data(kc);
+	bool val = uc->value.integer.value[0];
+	struct q6asm_dai_rtd *prtd;
+	int err, ret = 1;
+
+	guard(mutex)(&pdata->pp_lock);
+	if (pdata->eq_enable == val)
+		return 0;
+
+	pdata->eq_enable = val;
+	list_for_each_entry(prtd, &pdata->pp_streams, pp_node) {
+		err = val ? q6asm_dai_set_eq_bands(pdata, prtd) : 0;
+		if (!err)
+			err = q6asm_set_eq_enable(prtd->audio_client,
+						  prtd->stream_id, val);
+		if (err)
+			ret = err;
+	}
+
+	return ret;
+}
+
+static int q6asm_dai_eq_gain_info(struct snd_kcontrol *kc,
+				  struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = EQ_NUM_BANDS;
+	info->value.integer.min = -EQ_MAX_GAIN_MB;
+	info->value.integer.max = EQ_MAX_GAIN_MB;
+
+	return 0;
+}
+
+static int q6asm_dai_eq_gain_get(struct snd_kcontrol *kc,
+				 struct snd_ctl_elem_value *uc)
+{
+	struct q6asm_dai_data *pdata = q6asm_dai_kcontrol_data(kc);
+	int i;
+
+	guard(mutex)(&pdata->pp_lock);
+	for (i = 0; i < EQ_NUM_BANDS; i++)
+		uc->value.integer.value[i] = pdata->eq_gain_mb[i];
+
+	return 0;
+}
+
+static int q6asm_dai_eq_gain_put(struct snd_kcontrol *kc,
+				 struct snd_ctl_elem_value *uc)
+{
+	struct q6asm_dai_data *pdata = q6asm_dai_kcontrol_data(kc);
+	struct q6asm_dai_rtd *prtd;
+	int i, err, ret = 0;
+
+	for (i = 0; i < EQ_NUM_BANDS; i++)
+		if (uc->value.integer.value[i] < -EQ_MAX_GAIN_MB ||
+		    uc->value.integer.value[i] > EQ_MAX_GAIN_MB)
+			return -EINVAL;
+
+	guard(mutex)(&pdata->pp_lock);
+	for (i = 0; i < EQ_NUM_BANDS; i++) {
+		if (pdata->eq_gain_mb[i] == uc->value.integer.value[i])
+			continue;
+		pdata->eq_gain_mb[i] = uc->value.integer.value[i];
+		ret = 1;
+	}
+
+	if (!ret || !pdata->eq_enable)
+		return ret;
+
+	list_for_each_entry(prtd, &pdata->pp_streams, pp_node) {
+		err = q6asm_dai_set_eq_bands(pdata, prtd);
+		if (err)
+			ret = err;
+	}
+
+	return ret;
+}
+
+static const struct snd_kcontrol_new q6asm_dai_controls[] = {
+	SOC_SINGLE_BOOL_EXT("DSP Post Processing Switch", 0,
+			    q6asm_dai_postproc_get, q6asm_dai_postproc_put),
+	SOC_SINGLE_BOOL_EXT("DSP Equalizer Switch", 0,
+			    q6asm_dai_eq_enable_get, q6asm_dai_eq_enable_put),
+	{
+		.iface	= SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name	= "DSP Equalizer Gain",
+		.info	= q6asm_dai_eq_gain_info,
+		.get	= q6asm_dai_eq_gain_get,
+		.put	= q6asm_dai_eq_gain_put,
+	},
+};
+
 static const struct snd_soc_component_driver q6asm_fe_dai_component = {
 	.name			= DRV_NAME,
 	.open			= q6asm_dai_open,
@@ -1233,6 +1474,8 @@ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
 	.pointer		= q6asm_dai_pointer,
 	.pcm_new		= q6asm_dai_pcm_new,
 	.compress_ops		= &q6asm_dai_compress_ops,
+	.controls		= q6asm_dai_controls,
+	.num_controls		= ARRAY_SIZE(q6asm_dai_controls),
 	.dapm_widgets		= q6asm_dapm_widgets,
 	.num_dapm_widgets	= ARRAY_SIZE(q6asm_dapm_widgets),
 	.legacy_dai_naming	= 1,
@@ -1317,6 +1560,11 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 		pdata->sid = -1;
 	else
 		pdata->sid = args.args[0] & SID_MASK_DEFAULT;
+
+	INIT_LIST_HEAD(&pdata->pp_streams);
+	rc = devm_mutex_init(dev, &pdata->pp_lock);
+	if (rc)
+		return rc;
 
 	dev_set_drvdata(dev, pdata);
 
