@@ -210,6 +210,49 @@ static int cs35l41_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 	}
 }
 
+#define CS35L41_ALG_HALO	0x400a4
+#define CS35L41_ALG_CSPL	0xcd
+
+static void cs35l41_apply_cal(struct cs35l41_private *cs35l41)
+{
+	const struct cs35l41_cal *cal = &cs35l41->cal;
+	struct cs_dsp *dsp = &cs35l41->dsp.cs_dsp;
+	const struct {
+		const char *name;
+		unsigned int alg;
+		u32 val;
+	} ctls[] = {
+		{ "CAL_R",		CS35L41_ALG_CSPL, cal->r0 },
+		{ "CAL_AMBIENT",	CS35L41_ALG_CSPL, cal->ambient },
+		{ "CAL_STATUS",		CS35L41_ALG_CSPL, 1 },
+		{ "CAL_CHECKSUM",	CS35L41_ALG_CSPL, cal->r0 + 1 },
+		{ "VIMON_CAL",		CS35L41_ALG_HALO, cal->vsc && cal->isc ? 2 : 1 },
+		{ "VSC",		CS35L41_ALG_HALO, cal->vsc },
+		{ "ISC",		CS35L41_ALG_HALO, cal->isc },
+	};
+	int i, ret;
+
+	if (!cal->r0) {
+		dev_warn(cs35l41->dev, "No speaker calibration\n");
+		return;
+	}
+
+	guard(mutex)(&dsp->pwr_lock);
+
+	for (i = 0; i < ARRAY_SIZE(ctls); i++) {
+		__be32 val = cpu_to_be32(ctls[i].val);
+
+		ret = cs_dsp_coeff_write_ctrl(cs_dsp_get_ctl(dsp, ctls[i].name,
+							     WMFW_ADSP2_XM, ctls[i].alg),
+					      0, &val, sizeof(val));
+		if (ret < 0) {
+			dev_err(cs35l41->dev, "Failed to write %s: %d\n",
+				ctls[i].name, ret);
+			return;
+		}
+	}
+}
+
 static int cs35l41_dsp_audio_ev(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kcontrol, int event)
 {
@@ -220,8 +263,13 @@ static int cs35l41_dsp_audio_ev(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
-		if (!cs35l41->dsp.cs_dsp.running)
-			return wm_adsp_event(w, kcontrol, event);
+		if (!cs35l41->dsp.cs_dsp.running) {
+			ret = wm_adsp_event(w, kcontrol, event);
+			if (!ret)
+				cs35l41_apply_cal(cs35l41);
+
+			return ret;
+		}
 
 		ret = regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2, &fw_status);
 		if (ret < 0) {
@@ -1215,6 +1263,59 @@ err:
 	return ret;
 }
 
+#define CS35L41_CAL_ATTR(_name, _max)						\
+static ssize_t _name##_show(struct device *dev, struct device_attribute *attr,	\
+			    char *buf)						\
+{										\
+	struct cs35l41_private *cs35l41 = dev_get_drvdata(dev);			\
+										\
+	return sysfs_emit(buf, "%u\n", cs35l41->cal._name);			\
+}										\
+										\
+static ssize_t _name##_store(struct device *dev, struct device_attribute *attr,	\
+			     const char *buf, size_t count)			\
+{										\
+	struct cs35l41_private *cs35l41 = dev_get_drvdata(dev);			\
+	unsigned int val;							\
+	int ret;								\
+										\
+	ret = kstrtouint(buf, 0, &val);						\
+	if (ret)								\
+		return ret;							\
+	if (val > (_max))							\
+		return -ERANGE;							\
+										\
+	cs35l41->cal._name = val;						\
+										\
+	return count;								\
+}										\
+static DEVICE_ATTR_RW(_name)
+
+/* In the units of the firmware, applied when the firmware starts */
+CS35L41_CAL_ATTR(r0, U16_MAX);
+CS35L41_CAL_ATTR(ambient, 127);
+CS35L41_CAL_ATTR(vsc, 0xffffff);
+CS35L41_CAL_ATTR(isc, 0xffffff);
+
+static struct attribute *cs35l41_cal_attrs[] = {
+	&dev_attr_r0.attr,
+	&dev_attr_ambient.attr,
+	&dev_attr_vsc.attr,
+	&dev_attr_isc.attr,
+	NULL
+};
+
+static const struct attribute_group cs35l41_cal_group = {
+	.name = "calibration",
+	.attrs = cs35l41_cal_attrs,
+};
+
+const struct attribute_group *cs35l41_groups[] = {
+	&cs35l41_cal_group,
+	NULL
+};
+EXPORT_SYMBOL_GPL(cs35l41_groups);
+
 int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg)
 {
 	u32 regid, reg_revid, i, mtl_revid, chipid_match;
@@ -1538,6 +1639,7 @@ EXPORT_GPL_DEV_PM_OPS(cs35l41_pm_ops) = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(cs35l41_sys_suspend_noirq, cs35l41_sys_resume_noirq)
 };
 
+MODULE_IMPORT_NS("FW_CS_DSP");
 MODULE_DESCRIPTION("ASoC CS35L41 driver");
 MODULE_AUTHOR("David Rhodes, Cirrus Logic Inc, <david.rhodes@cirrus.com>");
 MODULE_LICENSE("GPL");

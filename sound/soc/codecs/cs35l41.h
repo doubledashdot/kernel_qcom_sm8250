@@ -22,6 +22,15 @@
 #define CS35L41_TX_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE)
 
 extern const struct dev_pm_ops cs35l41_pm_ops;
+extern const struct attribute_group *cs35l41_groups[];
+
+/* Factory calibration of the speaker, zero where there is none */
+struct cs35l41_cal {
+	unsigned int r0;
+	unsigned int ambient;
+	unsigned int vsc;
+	unsigned int isc;
+};
 
 struct cs35l41_private {
 	struct wm_adsp dsp; /* needs to be first member */
@@ -33,6 +42,7 @@ struct cs35l41_private {
 	int irq;
 	/* GPIO for /RST */
 	struct gpio_desc *reset_gpio;
+	struct cs35l41_cal cal;
 };
 
 int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg);
