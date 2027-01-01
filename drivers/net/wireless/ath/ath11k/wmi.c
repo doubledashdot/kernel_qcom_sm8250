@@ -8645,9 +8645,70 @@ static int ath11k_wmi_tlv_wow_wakeup_host_parse(struct ath11k_base *ab,
 	return 0;
 }
 
+static void ath11k_wmi_nlo_match(struct ath11k_base *ab, u32 vdev_id)
+{
+	struct ath11k_vif *arvif;
+
+	ath11k_dbg(ab, ATH11K_DBG_WMI, "nlo match vdev_id %u\n", vdev_id);
+
+	rcu_read_lock();
+
+	arvif = ath11k_mac_get_arvif_by_vdev_id(ab, vdev_id);
+	if (arvif && arvif->sched_scan) {
+		arvif->nlo_matched = true;
+		/* Userspace still has to read the results and connect */
+		pm_wakeup_event(ab->dev, ATH11K_NLO_WAKEUP_MS);
+	}
+
+	rcu_read_unlock();
+}
+
+static void ath11k_wmi_nlo_scan_complete(struct ath11k_base *ab, u32 vdev_id)
+{
+	struct ath11k_vif *arvif;
+
+	ath11k_dbg(ab, ATH11K_DBG_WMI, "nlo scan complete vdev_id %u\n",
+		   vdev_id);
+
+	rcu_read_lock();
+
+	/* The frames of the networks that matched have arrived by now */
+	arvif = ath11k_mac_get_arvif_by_vdev_id(ab, vdev_id);
+	if (arvif && arvif->nlo_matched) {
+		arvif->nlo_matched = false;
+		ieee80211_sched_scan_results(arvif->ar->hw);
+	}
+
+	rcu_read_unlock();
+}
+
+static void ath11k_wmi_nlo_event(struct ath11k_base *ab, struct sk_buff *skb,
+				 enum wmi_tlv_event_id id)
+{
+	const struct wmi_nlo_event *ev;
+	const void **tb;
+
+	tb = ath11k_wmi_tlv_parse_alloc(ab, skb, GFP_ATOMIC);
+	if (IS_ERR(tb)) {
+		ath11k_warn(ab, "failed to parse nlo event tlv: %ld\n",
+			    PTR_ERR(tb));
+		return;
+	}
+
+	ev = tb[WMI_TAG_NLO_EVENT];
+	if (!ev)
+		ath11k_warn(ab, "failed to fetch nlo event\n");
+	else if (id == WMI_NLO_MATCH_EVENTID)
+		ath11k_wmi_nlo_match(ab, ev->vdev_id);
+	else
+		ath11k_wmi_nlo_scan_complete(ab, ev->vdev_id);
+
+	kfree(tb);
+}
+
 static void ath11k_wmi_event_wow_wakeup_host(struct ath11k_base *ab, struct sk_buff *skb)
 {
-	struct wmi_wow_ev_arg ev = { };
+	struct wmi_wow_ev_arg ev = { .wake_reason = WOW_REASON_UNSPECIFIED };
 	int ret;
 
 	ret = ath11k_wmi_tlv_iter(ab, skb->data, skb->len,
@@ -8659,6 +8720,10 @@ static void ath11k_wmi_event_wow_wakeup_host(struct ath11k_base *ab, struct sk_b
 	}
 
 	ath11k_dbg(ab, ATH11K_DBG_WMI, "event wow wakeup host");
+
+	/* There is no separate match event if the match woke the host */
+	if (ev.wake_reason == WOW_REASON_NLOD)
+		ath11k_wmi_nlo_match(ab, ev.vdev_id);
 
 	complete(&ab->wow.wakeup_completed);
 }
@@ -9051,6 +9116,10 @@ static void ath11k_wmi_tlv_op_rx(struct ath11k_base *ab, struct sk_buff *skb)
 		break;
 	case WMI_PEER_STA_PS_STATECHG_EVENTID:
 		ath11k_wmi_event_peer_sta_ps_state_chg(ab, skb);
+		break;
+	case WMI_NLO_MATCH_EVENTID:
+	case WMI_NLO_SCAN_COMPLETE_EVENTID:
+		ath11k_wmi_nlo_event(ab, skb, id);
 		break;
 	case WMI_GTK_OFFLOAD_STATUS_EVENTID:
 		ath11k_wmi_gtk_offload_status_event(ab, skb);

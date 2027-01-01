@@ -24,6 +24,7 @@ struct rfc1042_hdr {
 #define ATH11K_WOW_RETRY_NUM		3
 #define ATH11K_WOW_RETRY_WAIT_MS	200
 #define ATH11K_WOW_PATTERNS		22
+#define ATH11K_NLO_WAKEUP_MS		5000
 
 #ifdef CONFIG_PM
 
@@ -32,6 +33,12 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan);
 int ath11k_wow_op_resume(struct ieee80211_hw *hw);
 void ath11k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled);
+int ath11k_wow_op_sched_scan_start(struct ieee80211_hw *hw,
+				   struct ieee80211_vif *vif,
+				   struct cfg80211_sched_scan_request *req,
+				   struct ieee80211_scan_ies *ies);
+int ath11k_wow_op_sched_scan_stop(struct ieee80211_hw *hw,
+				  struct ieee80211_vif *vif);
 int ath11k_wow_enable(struct ath11k_base *ab);
 int ath11k_wow_wakeup(struct ath11k_base *ab);
 

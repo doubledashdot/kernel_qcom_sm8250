@@ -6344,6 +6344,10 @@ struct wmi_replayc_cnt {
 	} __packed;
 } __packed;
 
+struct wmi_nlo_event {
+	u32 vdev_id;
+} __packed;
+
 struct wmi_gtk_offload_status_event {
 	u32 vdev_id;
 	u32 flags;

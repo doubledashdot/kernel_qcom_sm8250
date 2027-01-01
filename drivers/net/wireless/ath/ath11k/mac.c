@@ -10188,6 +10188,8 @@ static const struct ieee80211_ops ath11k_ops = {
 	.suspend			= ath11k_wow_op_suspend,
 	.resume				= ath11k_wow_op_resume,
 	.set_wakeup			= ath11k_wow_op_set_wakeup,
+	.sched_scan_start		= ath11k_wow_op_sched_scan_start,
+	.sched_scan_stop		= ath11k_wow_op_sched_scan_stop,
 #endif
 
 #ifdef CONFIG_ATH11K_DEBUGFS

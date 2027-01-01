@@ -419,6 +419,11 @@ struct ath11k_vif {
 	u32 num_stations;
 	bool reinstall_group_keys;
 
+	/* protected by conf_mutex */
+	bool sched_scan;
+	/* a network was found in the current cycle of the scheduled scan */
+	bool nlo_matched;
+
 	struct ath11k_reg_tpc_power_info reg_tpc_info;
 
 	/* Must be last - ends in a flexible-array member.

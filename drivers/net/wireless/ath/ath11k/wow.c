@@ -377,6 +377,9 @@ static int ath11k_vif_wow_set_wakeups(struct ath11k_vif *arvif,
 		if (wowlan->magic_pkt)
 			__set_bit(WOW_MAGIC_PKT_RECVD_EVENT, &wow_mask);
 
+		if (arvif->sched_scan)
+			__set_bit(WOW_NLO_DETECTED_EVENT, &wow_mask);
+
 		if (wowlan->nd_config) {
 			struct wmi_pno_scan_req *pno;
 			int ret;
@@ -783,6 +786,77 @@ void ath11k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)
 	mutex_unlock(&ar->conf_mutex);
 }
 
+int ath11k_wow_op_sched_scan_start(struct ieee80211_hw *hw,
+				   struct ieee80211_vif *vif,
+				   struct cfg80211_sched_scan_request *req,
+				   struct ieee80211_scan_ies *ies)
+{
+	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
+	struct ath11k *ar = hw->priv;
+	struct wmi_pno_scan_req *pno;
+	int ret;
+
+	if (vif->type != NL80211_IFTYPE_STATION)
+		return -EOPNOTSUPP;
+
+	pno = kzalloc_obj(*pno);
+	if (!pno)
+		return -ENOMEM;
+
+	ret = ath11k_wmi_pno_check_and_convert(ar, arvif->vdev_id, req, pno);
+	if (ret)
+		goto free;
+
+	mutex_lock(&ar->conf_mutex);
+
+	arvif->nlo_matched = false;
+	ret = ath11k_wmi_wow_config_pno(ar, arvif->vdev_id, pno);
+	if (ret)
+		ath11k_warn(ar->ab, "failed to start scheduled scan on vdev %i: %d\n",
+			    arvif->vdev_id, ret);
+	else
+		arvif->sched_scan = true;
+
+	mutex_unlock(&ar->conf_mutex);
+
+free:
+	kfree(pno);
+	return ret;
+}
+
+int ath11k_wow_op_sched_scan_stop(struct ieee80211_hw *hw,
+				  struct ieee80211_vif *vif)
+{
+	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
+	struct ath11k *ar = hw->priv;
+	struct wmi_pno_scan_req *pno;
+	int ret = 0;
+
+	pno = kzalloc_obj(*pno);
+	if (!pno)
+		return -ENOMEM;
+
+	mutex_lock(&ar->conf_mutex);
+
+	if (!arvif->sched_scan)
+		goto unlock;
+
+	/* A firmware that has to restart does not scan any more */
+	ret = ath11k_wmi_wow_config_pno(ar, arvif->vdev_id, pno);
+	if (ret == -ESHUTDOWN)
+		ret = 0;
+	if (ret)
+		ath11k_warn(ar->ab, "failed to stop scheduled scan on vdev %i: %d\n",
+			    arvif->vdev_id, ret);
+	else
+		arvif->sched_scan = false;
+
+unlock:
+	mutex_unlock(&ar->conf_mutex);
+	kfree(pno);
+	return ret;
+}
+
 int ath11k_wow_op_resume(struct ieee80211_hw *hw)
 {
 	struct ath11k *ar = hw->priv;
@@ -890,6 +964,9 @@ int ath11k_wow_init(struct ath11k *ar)
 	if (test_bit(WMI_TLV_SERVICE_NLO, ar->wmi->wmi_ab->svc_map)) {
 		ar->wow.wowlan_support.flags |= WIPHY_WOWLAN_NET_DETECT;
 		ar->wow.wowlan_support.max_nd_match_sets = WMI_PNO_MAX_SUPP_NETWORKS;
+		ar->hw->wiphy->max_sched_scan_reqs = 1;
+		ar->hw->wiphy->features |= NL80211_FEATURE_SCHED_SCAN_RANDOM_MAC_ADDR;
+		ieee80211_hw_set(ar->hw, WOWLAN_SCHED_SCAN);
 	}
 
 	ar->wow.max_num_patterns = ATH11K_WOW_PATTERNS;
