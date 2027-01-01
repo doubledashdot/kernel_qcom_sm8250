@@ -1529,6 +1529,48 @@
 		drive-strength = <2>;
 		bias-disable;
 	};
+
+	nfc_ese_off: nfc-ese-off-state {
+		miso-pins {
+			pins = "gpio48";
+			function = "gpio";
+			bias-pull-down;
+			input-enable;
+		};
+
+		mosi-clk-cs-pins {
+			pins = "gpio49", "gpio50", "gpio51";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-low;
+		};
+	};
+
+	nfc_ese_idle: nfc-ese-idle-state {
+		miso-pins {
+			pins = "gpio48";
+			function = "gpio";
+			bias-disable;
+			input-enable;
+		};
+
+		mosi-clk-pins {
+			pins = "gpio49", "gpio50";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+			output-low;
+		};
+
+		cs-pins {
+			pins = "gpio51";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+			output-high;
+		};
+	};
 };
 
 &i2c11 {
@@ -1611,6 +1653,16 @@
 		interrupts = <31 IRQ_TYPE_EDGE_RISING>;
 		enable-gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
 		firmware-gpios = <&tlmm 9 GPIO_ACTIVE_HIGH>;
+
+		/*
+		 * The secure element in the SN100 keeps the whole chip awake
+		 * while its SPI chip select is low, as the bootloader leaves
+		 * it. Release it once this controller is found: phones with
+		 * the S3FWRN5 have another chip on these pins.
+		 */
+		pinctrl-names = "init", "default";
+		pinctrl-0 = <&nfc_ese_off>;
+		pinctrl-1 = <&nfc_ese_idle>;
 	};
 };
 
