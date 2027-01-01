@@ -363,8 +363,10 @@
 		compatible = "maxim,max77705-charger";
 		reg = <0x69>;
 		monitored-battery = <&battery>;
-		io-channels = <&pm8150l_adc ADC5_GPIO1_100K_PU>;
-		io-channel-names = "batt-temp";
+		io-channels = <&pm8150l_adc ADC5_GPIO1_100K_PU>,
+			      <&pm8150l_adc ADC5_AMUX_THM3_100K_PU>,
+			      <&pm8150l_adc ADC5_AMUX_THM1_100K_PU>;
+		io-channel-names = "batt-temp", "chg-temp", "usb-temp";
 		interrupt-parent = <&max77705>;
 		interrupts = <0>;
 
@@ -524,6 +526,22 @@
 };
 
 &pm8150l_adc {
+	channel@4d {
+		reg = <ADC5_AMUX_THM1_100K_PU>;
+		label = "usb_therm";
+		qcom,pre-scaling = <1 1>;
+		qcom,hw-settle-time = <200>;
+		qcom,ratiometric;
+	};
+
+	channel@4f {
+		reg = <ADC5_AMUX_THM3_100K_PU>;
+		label = "chg_therm";
+		qcom,pre-scaling = <1 1>;
+		qcom,hw-settle-time = <200>;
+		qcom,ratiometric;
+	};
+
 	channel@52 {
 		reg = <ADC5_GPIO1_100K_PU>;
 		label = "batt_therm";
