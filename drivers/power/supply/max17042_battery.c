@@ -59,6 +59,10 @@
 #define MAX17042_CRITICAL_SOC		0x03
 
 #define MAX77705_MONITOR_MS		30000
+#define MAX77705_SOC_STEP_MS		10000
+#define MAX77705_SOC_STEP_ASLEEP_MS	30000
+#define MAX77705_ASLEEP_MS		60000
+#define MAX77705_EMPTY_UV		3200000
 
 #define MAX17042_CURRENT_LSB		1562500ll /* 1.5625µV/Rsense */
 #define MAX17042_CAPACITY_LSB		5000000ll /* 5.0µVH/Rsense */
@@ -95,6 +99,10 @@ struct max17042_chip {
 	bool   enable_vchg_override;
 	bool   init_complete;
 	bool   is_max77705;
+	struct mutex soc_lock;	/* protects the reported soc */
+	int    soc_reported;	/* negative before the first reading */
+	int    soc_notified;	/* by the monitor */
+	ktime_t soc_time;	/* of the last step or match */
 	bool   hib_restore_pending;
 	u16    hib_cfg;
 	unsigned int r_sns;
@@ -167,6 +175,73 @@ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
 	*temp = sign_extend32(data, 15);
 	/* The value is converted into deci-centigrade scale */
 	*temp = MAX17042_TEMPERATURE_LSB(*temp * 10);
+	return 0;
+}
+
+/*
+ * The model corrects itself in one step, for example when a load pulls the
+ * voltage below the empty voltage. Move the reported soc 1% at a time towards
+ * the gauge, and never up while the battery is discharging.
+ */
+static int max77705_get_soc(struct max17042_chip *chip, int *soc, bool *settled)
+{
+	ktime_t now = ktime_get_boottime();
+	s64 elapsed;
+	int gauge, steps, ret;
+	u32 data, vavg;
+	bool charger;
+
+	/* Asks the other power supplies, so not under the lock */
+	charger = power_supply_is_system_supplied() > 0;
+
+	guard(mutex)(&chip->soc_lock);
+
+	ret = regmap_read(chip->regmap, MAX17042_RepSOC, &data);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(chip->regmap, MAX17042_AvgVCELL, &vavg);
+	if (ret)
+		return ret;
+
+	gauge = min(data >> 8, 100);
+	*settled = true;
+
+	/* The battery really is empty: no time left for small steps */
+	if (chip->soc_reported < 0 || gauge == chip->soc_reported ||
+	    (gauge < chip->soc_reported &&
+	     MAX17042_VOLTAGE_LSB(vavg) < MAX77705_EMPTY_UV)) {
+		chip->soc_reported = gauge;
+		chip->soc_time = now;
+		goto out;
+	}
+
+	/* After a long sleep, a charger may have come and gone */
+	elapsed = ktime_ms_delta(now, chip->soc_time);
+	if (gauge > chip->soc_reported && !charger &&
+	    elapsed <= MAX77705_ASLEEP_MS) {
+		chip->soc_time = now;
+		goto out;
+	}
+
+	*settled = false;
+	if (elapsed < MAX77705_SOC_STEP_MS)
+		goto out;
+
+	/* The monitor runs more often than this unless the phone was asleep */
+	steps = 1;
+	if (elapsed > MAX77705_ASLEEP_MS)
+		steps = min_t(s64, elapsed / MAX77705_SOC_STEP_ASLEEP_MS, 100);
+
+	if (gauge > chip->soc_reported)
+		chip->soc_reported = min(gauge, chip->soc_reported + steps);
+	else
+		chip->soc_reported = max(gauge, chip->soc_reported - steps);
+	chip->soc_time = now;
+	*settled = gauge == chip->soc_reported;
+
+out:
+	*soc = chip->soc_reported;
 	return 0;
 }
 
@@ -375,6 +450,15 @@ static int max17042_get_property(struct power_supply *psy,
 		val->intval = MAX17042_VOLTAGE_LSB(data);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
+		if (chip->is_max77705 && chip->enable_current_sense) {
+			bool settled;
+
+			ret = max77705_get_soc(chip, &val->intval, &settled);
+			if (ret < 0)
+				return ret;
+			break;
+		}
+
 		if (chip->enable_current_sense)
 			ret = regmap_read(map, MAX17042_RepSOC, &data);
 		else
@@ -1237,10 +1321,21 @@ static void max77705_monitor_worker(struct work_struct *work)
 {
 	struct max17042_chip *chip = container_of(to_delayed_work(work),
 				struct max17042_chip, monitor_work);
+	bool settled = true;
+	int soc;
 
 	max77705_update_temperature(chip);
+
+	if (chip->enable_current_sense &&
+	    !max77705_get_soc(chip, &soc, &settled) &&
+	    soc != chip->soc_notified) {
+		chip->soc_notified = soc;
+		power_supply_changed(chip->battery);
+	}
+
 	queue_delayed_work(system_power_efficient_wq, &chip->monitor_work,
-			   msecs_to_jiffies(MAX77705_MONITOR_MS));
+			   msecs_to_jiffies(settled ? MAX77705_MONITOR_MS :
+					    MAX77705_SOC_STEP_MS));
 }
 
 static void max77705_stop_monitor(void *data)
@@ -1544,6 +1639,11 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 	chip->chip_type = chip_type;
 	chip->is_max77705 = of_device_is_compatible(dev->of_node,
 						    "maxim,max77705-battery");
+	chip->soc_reported = -1;
+	chip->soc_notified = -1;
+	ret = devm_mutex_init(dev, &chip->soc_lock);
+	if (ret)
+		return ret;
 
 	if (IS_REACHABLE(CONFIG_IIO) &&
 	    device_property_match_string(dev, "io-channel-names", "batt-temp") >= 0) {
