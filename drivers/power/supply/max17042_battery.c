@@ -40,6 +40,7 @@
 
 /* Interrupt mask bits */
 #define CFG_ALRT_BIT_ENBL	(1 << 2)
+#define CFG_TEX_BIT		(1 << 8)
 #define CFG2_DSOCI_BIT_ENBL	(1 << 7)
 
 #define VFSOC0_LOCK		0x0000
@@ -56,6 +57,8 @@
 #define MAX17042_VMAX_TOLERANCE		50 /* 50 mV */
 
 #define MAX17042_CRITICAL_SOC		0x03
+
+#define MAX77705_MONITOR_MS		30000
 
 #define MAX17042_CURRENT_LSB		1562500ll /* 1.5625µV/Rsense */
 #define MAX17042_CAPACITY_LSB		5000000ll /* 5.0µVH/Rsense */
@@ -84,12 +87,14 @@ struct max17042_chip {
 	enum max170xx_chip_type chip_type;
 	struct max17042_config_data *config_data;
 	struct delayed_work work;
+	struct delayed_work monitor_work;
 	int    irq;
 	int    task_period;
 	bool   enable_current_sense;
 	bool   enable_por_init;
 	bool   enable_vchg_override;
 	bool   init_complete;
+	bool   is_max77705;
 	bool   hib_restore_pending;
 	u16    hib_cfg;
 	unsigned int r_sns;
@@ -144,8 +149,7 @@ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
 			return ret;
 
 		/* The PM8150L thermistor table saturates at -40 C. */
-		if (millicelsius == -40000 &&
-		    of_device_is_compatible(chip->dev->of_node, "maxim,max77705-battery")) {
+		if (millicelsius == -40000 && chip->is_max77705) {
 			usleep_range(2000, 3000);
 			ret = iio_read_channel_processed(chip->batt_temp, &millicelsius);
 			if (ret < 0)
@@ -1190,7 +1194,7 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 		return IRQ_HANDLED;
 
 	/* MAX77705 can keep the parent IRQ asserted after STATUS clears. */
-	if (!val && of_device_is_compatible(chip->dev->of_node, "maxim,max77705-battery"))
+	if (!val && chip->is_max77705)
 		return IRQ_HANDLED;
 
 	if ((val & STATUS_SMN_BIT) || (val & STATUS_SMX_BIT) ||
@@ -1205,6 +1209,57 @@ static irqreturn_t max17042_thread_handler(int id, void *dev)
 
 	power_supply_changed(chip->battery);
 	return IRQ_HANDLED;
+}
+
+/*
+ * The fuel gauge has no thermistor of its own on these boards. Its model
+ * needs the battery temperature, so pass on what the PMIC measures.
+ */
+static void max77705_update_temperature(struct max17042_chip *chip)
+{
+	int temp;
+
+	if (max17042_get_temperature(chip, &temp))
+		return;
+
+	temp = clamp(temp, -400, 1000);
+	regmap_write(chip->regmap, MAX17042_TEMP, (u16)(temp * 256 / 10));
+}
+
+static void max77705_monitor_worker(struct work_struct *work)
+{
+	struct max17042_chip *chip = container_of(to_delayed_work(work),
+				struct max17042_chip, monitor_work);
+
+	max77705_update_temperature(chip);
+	queue_delayed_work(system_power_efficient_wq, &chip->monitor_work,
+			   msecs_to_jiffies(MAX77705_MONITOR_MS));
+}
+
+static void max77705_stop_monitor(void *data)
+{
+	struct max17042_chip *chip = data;
+
+	cancel_delayed_work_sync(&chip->monitor_work);
+}
+
+static int max77705_start_monitor(struct max17042_chip *chip)
+{
+	int ret;
+
+	/* The host writes the temperature */
+	ret = regmap_set_bits(chip->regmap, MAX17042_CONFIG, CFG_TEX_BIT);
+	if (ret)
+		return ret;
+
+	INIT_DEFERRABLE_WORK(&chip->monitor_work, max77705_monitor_worker);
+	ret = devm_add_action_or_reset(chip->dev, max77705_stop_monitor, chip);
+	if (ret)
+		return ret;
+
+	queue_delayed_work(system_power_efficient_wq, &chip->monitor_work, 0);
+
+	return 0;
 }
 
 static void max17042_init_worker(struct work_struct *work)
@@ -1480,6 +1535,8 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 
 	chip->dev = dev;
 	chip->chip_type = chip_type;
+	chip->is_max77705 = of_device_is_compatible(dev->of_node,
+						    "maxim,max77705-battery");
 
 	if (IS_REACHABLE(CONFIG_IIO) &&
 	    device_property_match_string(dev, "io-channel-names", "batt-temp") >= 0) {
@@ -1605,6 +1662,12 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 		WRITE_ONCE(chip->init_complete, true);
 	}
 
+	if (chip->is_max77705 && chip->batt_temp) {
+		ret = max77705_start_monitor(chip);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to start the monitor\n");
+	}
+
 	return 0;
 }
 
@@ -1655,6 +1718,9 @@ static int max17042_suspend(struct device *dev)
 {
 	struct max17042_chip *chip = dev_get_drvdata(dev);
 
+	if (chip->is_max77705 && chip->batt_temp)
+		cancel_delayed_work_sync(&chip->monitor_work);
+
 	/*
 	 * disable the irq and enable irq_wake
 	 * capability to the interrupt line.
@@ -1678,6 +1744,10 @@ static int max17042_resume(struct device *dev)
 		/* re-arm runtime SOC alerts */
 		max17042_enable_soc_alerts(chip);
 	}
+
+	if (chip->is_max77705 && chip->batt_temp)
+		queue_delayed_work(system_power_efficient_wq,
+				   &chip->monitor_work, HZ);
 
 	return 0;
 }
