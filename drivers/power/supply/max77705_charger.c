@@ -25,6 +25,31 @@
 #define TEMP_RECHECK_MS		1000
 #define TEMP_HYSTERESIS_MC	2000
 
+/*
+ * Limits of the vendor kernel for the Galaxy S20 FE. They only apply to boards
+ * that describe the thermistors.
+ */
+#define WARM_MC			42000
+#define WARM_RECOVERY_MC	40000
+#define WARM_CHARGE_UA		1550000
+#define WARM_FLOAT_UV		4150000
+#define WARM_RECHARGE_UV	4000000
+#define MIXED_CHG_MC		50000
+#define MIXED_RECOVERY_MC	39000
+#define CHG_WARM_MC		45000
+#define CHG_WARM_RECOVERY_MC	43000
+#define CHG_WARM_CHARGE_UA	1900000
+#define USB_HOT_MC		70000
+#define USB_HOT_RECOVERY_MC	68000
+
+static const struct {
+	int temp;	/* and below */
+	int ua;
+} max77705_cold_limits[] = {
+	{ 5000, 400000 },
+	{ 15000, 1000000 },
+};
+
 static const char *max77705_charger_model		= "max77705";
 static const char *max77705_charger_manufacturer	= "Maxim Integrated";
 
@@ -153,7 +178,12 @@ static void max77705_charger_disable(void *data)
 /* The mode without OTG or UNO. BUCK alone runs the system, not the battery. */
 static unsigned int max77705_input_mode(struct max77705_charger_data *chg)
 {
-	if (chg->bypass || chg->temp_health != POWER_SUPPLY_HEALTH_GOOD)
+	/* Run from the battery */
+	if (chg->temp.usb_hot)
+		return 0;
+
+	if (chg->bypass || chg->temp.health != POWER_SUPPLY_HEALTH_GOOD ||
+	    chg->temp.warm_pause || chg->temp.mixed_pause)
 		return MAX77705_BUCK_MASK;
 
 	return MAX77705_CHG_MASK | MAX77705_BUCK_MASK;
@@ -415,8 +445,8 @@ static int max77705_get_health(struct max77705_charger_data *chg, int *val)
 		if (ret || (*val != POWER_SUPPLY_HEALTH_GOOD))
 			return ret;
 	}
-	if (chg->temp_health != POWER_SUPPLY_HEALTH_GOOD) {
-		*val = chg->temp_health;
+	if (chg->temp.health != POWER_SUPPLY_HEALTH_GOOD) {
+		*val = chg->temp.health;
 		return 0;
 	}
 	return max77705_get_battery_health(chg, val);
@@ -450,6 +480,21 @@ static int max77705_get_charge_current(struct max77705_charger_data *chg,
 	*val = reg_data <= 0x2 ? MAX77705_CURRENT_CHGIN_MIN : reg_data * MAX77705_CURRENT_CHG_STEP;
 
 	return 0;
+}
+
+static int max77705_update_charge_current(struct max77705_charger_data *chg)
+{
+	int ua = min(chg->cc_ua, chg->temp.cold_ua);
+
+	if (chg->temp.warm)
+		ua = min(ua, WARM_CHARGE_UA);
+	if (chg->temp.chg_warm)
+		ua = min(ua, CHG_WARM_CHARGE_UA);
+
+	return max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
+				    MAX77705_CURRENT_CHGIN_MIN,
+				    MAX77705_CURRENT_CHGIN_MAX,
+				    MAX77705_CURRENT_CHG_STEP, ua);
 }
 
 static int max77705_set_float_voltage(struct max77705_charger_data *chg,
@@ -550,11 +595,10 @@ static int max77705_set_property(struct power_supply *psy,
 		power_supply_changed(psy);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		err = max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
-					   MAX77705_CURRENT_CHGIN_MIN,
-					   MAX77705_CURRENT_CHGIN_MAX,
-					   MAX77705_CURRENT_CHG_STEP,
-					   val->intval);
+		mutex_lock(&chg->mode_lock);
+		chg->cc_ua = val->intval;
+		err = max77705_update_charge_current(chg);
+		mutex_unlock(&chg->mode_lock);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		err = max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
@@ -628,27 +672,89 @@ static void max77705_chgin_isr_work(struct work_struct *work)
 	power_supply_changed(chg->psy_chg);
 }
 
-/*
- * The chip does not know the battery temperature, so stop charging here when
- * it leaves the range of the battery. A single reading can be wrong.
- */
-static void max77705_check_temp(struct max77705_charger_data *chg, int temp)
+/* Above the threshold, and then until it is back at the recovery temperature */
+static bool max77705_is_warm(bool was_warm, int temp, int threshold, int recovery)
+{
+	return temp >= threshold || (was_warm && temp > recovery);
+}
+
+static bool max77705_battery_below(int uv)
+{
+	struct power_supply *psy = power_supply_get_by_name("max170xx_battery");
+	union power_supply_propval val;
+	bool below = false;
+
+	if (!psy)
+		return false;
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val))
+		below = val.intval < uv;
+	power_supply_put(psy);
+
+	return below;
+}
+
+static int max77705_temp_health(struct max77705_charger_data *chg, int temp)
 {
 	int min = chg->bat_info->temp_min * 1000;
 	int max = chg->bat_info->temp_max * 1000;
-	int health = POWER_SUPPLY_HEALTH_GOOD;
 
-	if (chg->temp_health == POWER_SUPPLY_HEALTH_COLD)
+	if (chg->temp.health == POWER_SUPPLY_HEALTH_COLD)
 		min += TEMP_HYSTERESIS_MC;
-	else if (chg->temp_health == POWER_SUPPLY_HEALTH_OVERHEAT)
+	else if (chg->temp.health == POWER_SUPPLY_HEALTH_OVERHEAT)
 		max -= TEMP_HYSTERESIS_MC;
 
 	if (temp <= min)
-		health = POWER_SUPPLY_HEALTH_COLD;
-	else if (temp >= max)
-		health = POWER_SUPPLY_HEALTH_OVERHEAT;
+		return POWER_SUPPLY_HEALTH_COLD;
+	if (temp >= max)
+		return POWER_SUPPLY_HEALTH_OVERHEAT;
+	return POWER_SUPPLY_HEALTH_GOOD;
+}
 
-	if (health == chg->temp_health) {
+static int max77705_cold_limit(struct max77705_charger_data *chg, int temp)
+{
+	for (int i = 0; i < ARRAY_SIZE(max77705_cold_limits); i++) {
+		int limit = max77705_cold_limits[i].temp;
+		int ua = max77705_cold_limits[i].ua;
+
+		if (temp <= limit ||
+		    (chg->temp.cold_ua <= ua && temp < limit + TEMP_HYSTERESIS_MC))
+			return ua;
+	}
+
+	return INT_MAX;
+}
+
+/*
+ * The chip does not know the battery temperature, so limit or stop charging
+ * here. A single reading can be wrong.
+ */
+static void max77705_check_temp(struct max77705_charger_data *chg, int status,
+				int temp)
+{
+	const struct max77705_temp_state *old = &chg->temp;
+	struct max77705_temp_state new = {
+		.health = max77705_temp_health(chg, temp),
+		.cold_ua = max77705_cold_limit(chg, temp),
+		.warm = max77705_is_warm(old->warm, temp, WARM_MC, WARM_RECOVERY_MC),
+		.chg_warm = max77705_is_warm(old->chg_warm, chg->chg_mc, CHG_WARM_MC,
+					     CHG_WARM_RECOVERY_MC),
+		.usb_hot = max77705_is_warm(old->usb_hot, chg->usb_mc, USB_HOT_MC,
+					    USB_HOT_RECOVERY_MC),
+	};
+
+	new.mixed_pause = (temp >= WARM_MC && chg->chg_mc >= MIXED_CHG_MC) ||
+			  (old->mixed_pause && temp > MIXED_RECOVERY_MC);
+
+	/* A warm battery must not stay at a high voltage */
+	if (new.warm)
+		new.warm_pause = (!old->warm || old->warm_pause ||
+				  status == POWER_SUPPLY_STATUS_FULL) &&
+				 !max77705_battery_below(WARM_RECHARGE_UV);
+
+	if (new.health == old->health && new.cold_ua == old->cold_ua &&
+	    new.warm == old->warm && new.warm_pause == old->warm_pause &&
+	    new.mixed_pause == old->mixed_pause &&
+	    new.chg_warm == old->chg_warm && new.usb_hot == old->usb_hot) {
 		chg->temp_recheck = false;
 		return;
 	}
@@ -657,18 +763,41 @@ static void max77705_check_temp(struct max77705_charger_data *chg, int temp)
 		return;
 
 	mutex_lock(&chg->mode_lock);
-	chg->temp_health = health;
-	if (!chg->otg_enabled && !chg->uno_enabled) {
-		regmap_field_write(chg->rfield[MAX77705_CHGPROT],
-				   MAX77705_CHGPROT_UNLOCKED);
+	chg->temp = new;
+	regmap_field_write(chg->rfield[MAX77705_CHGPROT], MAX77705_CHGPROT_UNLOCKED);
+	max77705_update_charge_current(chg);
+	max77705_set_float_voltage(chg, new.warm ? min(WARM_FLOAT_UV, chg->float_uv) :
+						   chg->float_uv);
+	if (!chg->otg_enabled && !chg->uno_enabled)
 		regmap_field_write(chg->rfield[MAX77705_MODE],
 				   max77705_input_mode(chg));
-	}
 	mutex_unlock(&chg->mode_lock);
 
-	dev_warn(chg->dev, "battery at %d mC, charging %s\n", temp,
-		 health == POWER_SUPPLY_HEALTH_GOOD ? "allowed" : "stopped");
+	dev_info(chg->dev, "battery %d mC, charger %d mC, connector %d mC: charging %s\n",
+		 temp, chg->chg_mc, chg->usb_mc,
+		 !(max77705_input_mode(chg) & MAX77705_CHG_MASK) ? "stopped" :
+		 new.warm || new.chg_warm || new.cold_ua != INT_MAX ? "limited" :
+								      "allowed");
 	power_supply_changed(chg->psy_chg);
+}
+
+/* Without the thermistor there is no limit. On an error, keep the last value. */
+static int max77705_read_temp(struct max77705_charger_data *chg,
+			      struct iio_channel *channel, int *temp)
+{
+	int ret, val;
+
+	if (!channel)
+		return 0;
+
+	ret = iio_read_channel_processed(channel, &val);
+	if (ret < 0) {
+		dev_warn_ratelimited(chg->dev, "cannot read a temperature: %d\n", ret);
+		return ret;
+	}
+	*temp = val;
+
+	return 0;
 }
 
 static void max77705_temp_work(struct work_struct *work)
@@ -676,15 +805,14 @@ static void max77705_temp_work(struct work_struct *work)
 	struct max77705_charger_data *chg =
 		container_of(work, struct max77705_charger_data, temp_work.work);
 	int status = POWER_SUPPLY_STATUS_UNKNOWN;
-	int temp, ret;
+	int temp;
 	bool powered;
 
-	ret = iio_read_channel_processed(chg->batt_temp, &temp);
-	if (ret < 0)
-		dev_warn_ratelimited(chg->dev, "cannot read the battery temperature: %d\n",
-				     ret);
-	else
-		max77705_check_temp(chg, temp);
+	max77705_get_status(chg, &status);
+	max77705_read_temp(chg, chg->chg_temp, &chg->chg_mc);
+	max77705_read_temp(chg, chg->usb_temp, &chg->usb_mc);
+	if (!max77705_read_temp(chg, chg->batt_temp, &temp))
+		max77705_check_temp(chg, status, temp);
 
 	/*
 	 * This work does not run in suspend, so stay awake while charging. The
@@ -699,7 +827,8 @@ static void max77705_temp_work(struct work_struct *work)
 		pm_stay_awake(chg->dev);
 
 	if (powered ||
-	    chg->temp_health != POWER_SUPPLY_HEALTH_GOOD || chg->temp_recheck)
+	    chg->temp.health != POWER_SUPPLY_HEALTH_GOOD || chg->temp.usb_hot ||
+	    chg->temp_recheck)
 		queue_delayed_work(chg->wqueue, &chg->temp_work,
 				   msecs_to_jiffies(chg->temp_recheck ?
 						    TEMP_RECHECK_MS : TEMP_POLL_MS));
@@ -801,10 +930,11 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 	/* MINVSYS 3.6V(default) */
 	if (info->voltage_max_design_uv < 0) {
 		dev_warn(chg->dev, "missing battery:voltage-max-design-microvolt\n");
-		max77705_set_float_voltage(chg, 4200000);
+		chg->float_uv = 4200000;
 	} else {
-		max77705_set_float_voltage(chg, info->voltage_max_design_uv);
+		chg->float_uv = info->voltage_max_design_uv;
 	}
+	max77705_set_float_voltage(chg, chg->float_uv);
 
 	err = regmap_field_write(chg->rfield[MAX77705_VCHGIN], MAX77705_VCHGIN_4_5);
 	if (err)
@@ -838,14 +968,13 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 		goto err;
 
 	if (info->constant_charge_current_max_ua > 0) {
-		err = max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
-					   MAX77705_CURRENT_CHGIN_MIN,
-					   MAX77705_CURRENT_CHGIN_MAX,
-					   MAX77705_CURRENT_CHG_STEP,
-					   info->constant_charge_current_max_ua);
-		if (err)
-			goto err;
+		chg->cc_ua = info->constant_charge_current_max_ua;
+		err = max77705_update_charge_current(chg);
+	} else {
+		err = max77705_get_charge_current(chg, &chg->cc_ua);
 	}
+	if (err)
+		goto err;
 
 	return 0;
 
@@ -1047,6 +1176,19 @@ static const struct regulator_desc max77705_uno_desc = {
 	.n_voltages = MAX77705_UNO_N_VOLTAGES,
 };
 
+static int max77705_get_thermistor(struct device *dev, const char *name,
+				   struct iio_channel **channel)
+{
+	if (device_property_match_string(dev, "io-channel-names", name) < 0)
+		return 0;
+
+	*channel = devm_iio_channel_get(dev, name);
+	if (IS_ERR(*channel))
+		return dev_err_probe(dev, PTR_ERR(*channel), "cannot get %s\n", name);
+
+	return 0;
+}
+
 static int max77705_charger_probe(struct i2c_client *i2c)
 {
 	struct power_supply_config pscfg = {};
@@ -1063,7 +1205,8 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	chg->dev = dev;
-	chg->temp_health = POWER_SUPPLY_HEALTH_GOOD;
+	chg->temp.health = POWER_SUPPLY_HEALTH_GOOD;
+	chg->temp.cold_ua = INT_MAX;
 	mutex_init(&chg->mode_lock);
 	i2c_set_clientdata(i2c, chg);
 
@@ -1091,6 +1234,13 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 		if (IS_ERR(chg->batt_temp))
 			return dev_err_probe(dev, PTR_ERR(chg->batt_temp),
 					     "cannot get the battery thermistor\n");
+
+		ret = max77705_get_thermistor(dev, "chg-temp", &chg->chg_temp);
+		if (ret)
+			return ret;
+		ret = max77705_get_thermistor(dev, "usb-temp", &chg->usb_temp);
+		if (ret)
+			return ret;
 	}
 
 	pscfg.fwnode = dev_fwnode(dev);

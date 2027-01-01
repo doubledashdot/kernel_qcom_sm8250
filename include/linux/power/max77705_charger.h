@@ -195,6 +195,17 @@ static const struct reg_field max77705_reg_field[MAX77705_N_REGMAP_FIELDS] = {
 	[MAX77705_VCHGIN]		= REG_FIELD(MAX77705_CHG_REG_CNFG_12,   3, 4),
 };
 
+/* What the temperatures allow, with hysteresis */
+struct max77705_temp_state {
+	int			health;		/* why charging is stopped, or GOOD */
+	int			cold_ua;	/* limit for a cold battery, or INT_MAX */
+	bool			warm;		/* battery: less current and voltage */
+	bool			warm_pause;	/* battery: warm, and charged enough */
+	bool			mixed_pause;	/* battery and charger are both warm */
+	bool			chg_warm;	/* charger: less current */
+	bool			usb_hot;	/* connector: take nothing from the input */
+};
+
 struct max77705_charger_data {
 	struct device			*dev;
 	struct regmap		*regmap;
@@ -205,8 +216,14 @@ struct max77705_charger_data {
 	struct delayed_work	wcin_work;
 	struct delayed_work	temp_work;
 	struct iio_channel	*batt_temp;
-	int			temp_health;	/* why charging is stopped, or GOOD */
+	struct iio_channel	*chg_temp;
+	struct iio_channel	*usb_temp;
+	int			chg_mc;		/* last values, in millidegrees */
+	int			usb_mc;
+	struct max77705_temp_state temp;
 	bool			temp_recheck;
+	int			cc_ua;		/* charge current without the limits */
+	int			float_uv;
 	bool			bypass;
 	struct power_supply	*psy_chg;
 	struct mutex		mode_lock;
