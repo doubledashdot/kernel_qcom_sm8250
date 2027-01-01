@@ -1932,6 +1932,7 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	unsigned long deadline;
 	unsigned int busy;
 	int err;
 
@@ -1948,6 +1949,16 @@ static int mhi_pci_do_suspend(struct device *dev, bool system_sleep)
 
 	if (work_pending(&mhi_pdev->resume_work) ||
 	    (work_busy(&mhi_pdev->resume_work) & WORK_BUSY_RUNNING))
+		goto abort_suspend;
+
+	/*
+	 * The modem trains its link again while it restarts. Losing the
+	 * link to system sleep at that point leaves it unreachable.
+	 */
+	deadline = READ_ONCE(mhi_pdev->mission_deadline);
+	if (mhi_pdev->r8q && system_sleep && deadline &&
+	    test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
+	    mhi_cntrl->ee != MHI_EE_AMSS && time_before(jiffies, deadline))
 		goto abort_suspend;
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
