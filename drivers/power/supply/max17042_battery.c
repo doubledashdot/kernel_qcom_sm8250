@@ -1126,7 +1126,9 @@ static void max17042_set_soc_threshold(struct max17042_chip *chip, u16 off)
 	u32 soc, soc_tr;
 
 	/* program interrupt thresholds such that we should
-	 * get interrupt for every 'off' perc change in the soc
+	 * get interrupt for every 'off' perc change in the soc.
+	 * The alerts fire when the soc reaches the maximum, but only
+	 * once it is below the minimum.
 	 */
 	if (chip->enable_current_sense)
 		regmap_read(map, MAX17042_RepSOC, &soc);
@@ -1134,8 +1136,8 @@ static void max17042_set_soc_threshold(struct max17042_chip *chip, u16 off)
 		regmap_read(map, MAX17042_VFSOC, &soc);
 	soc >>= 8;
 	soc_tr = (soc + off) << 8;
-	if (off < soc)
-		soc_tr |= soc - off;
+	if (off <= soc)
+		soc_tr |= soc - off + 1;
 	regmap_write(map, MAX17042_SALRT_Th, soc_tr);
 }
 
