@@ -25,6 +25,19 @@ properties:
   reg:
     maxItems: 1
 
+  io-channels:
+    description:
+      Thermistors, as the charger cannot measure any of these temperatures.
+    minItems: 1
+    maxItems: 3
+
+  io-channel-names:
+    minItems: 1
+    items:
+      - const: batt-temp
+      - const: chg-temp
+      - const: usb-temp
+
 required:
   - compatible
   - reg
