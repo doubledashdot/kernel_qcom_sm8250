@@ -60,6 +60,9 @@ Description:
 		The "-left" and "-right" labels are for devices with multiple
 		antennas.
 
+		* "proximity-fingerprint" indicates a finger on a fingerprint
+		  reader below the display, detected while the display is off
+
 		In some laptops/tablets the standardized proximity sensor labels
 		instead	indicate proximity to a specific part of the device:
 
