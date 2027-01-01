@@ -63,6 +63,8 @@
 #define MAX77705_SOC_STEP_ASLEEP_MS	30000
 #define MAX77705_ASLEEP_MS		60000
 #define MAX77705_EMPTY_UV		3200000
+/* Empty below 2.5 V, until above 3.36 V */
+#define MAX77705_VEMPTY_UNUSED		0x7d54
 
 #define MAX17042_CURRENT_LSB		1562500ll /* 1.5625µV/Rsense */
 #define MAX17042_CAPACITY_LSB		5000000ll /* 5.0µVH/Rsense */
@@ -179,9 +181,11 @@ static int max17042_get_temperature(struct max17042_chip *chip, int *temp)
 }
 
 /*
- * The model corrects itself in one step, for example when a load pulls the
- * voltage below the empty voltage. Move the reported soc 1% at a time towards
- * the gauge, and never up while the battery is discharging.
+ * The model can correct itself in one step. Move the reported soc 1% at a time
+ * towards the gauge, and never up while the battery is discharging.
+ *
+ * The gauge does not look for an empty battery, see max17042_probe(). Move
+ * towards 0% while the average voltage is too low.
  */
 static int max77705_get_soc(struct max17042_chip *chip, int *soc, bool *settled)
 {
@@ -205,12 +209,12 @@ static int max77705_get_soc(struct max17042_chip *chip, int *soc, bool *settled)
 		return ret;
 
 	gauge = min(data >> 8, 100);
-	*settled = true;
+	if (chip->soc_reported >= 0 && !charger &&
+	    MAX17042_VOLTAGE_LSB(vavg) < MAX77705_EMPTY_UV)
+		gauge = 0;
 
-	/* The battery really is empty: no time left for small steps */
-	if (chip->soc_reported < 0 || gauge == chip->soc_reported ||
-	    (gauge < chip->soc_reported &&
-	     MAX17042_VOLTAGE_LSB(vavg) < MAX77705_EMPTY_UV)) {
+	*settled = true;
+	if (chip->soc_reported < 0 || gauge == chip->soc_reported) {
 		chip->soc_reported = gauge;
 		chip->soc_time = now;
 		goto out;
@@ -418,6 +422,11 @@ static int max17042_get_property(struct power_supply *psy,
 		val->intval = (data & 0xff) * 20000; /* Units of 20mV */
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
+		if (chip->is_max77705 && chip->enable_current_sense) {
+			val->intval = MAX77705_EMPTY_UV;
+			break;
+		}
+
 		if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX17042)
 			ret = regmap_read(map, MAX17042_V_empty, &data);
 		else
@@ -1711,6 +1720,19 @@ static int max17042_probe(struct i2c_client *client, struct device *dev, int irq
 	}
 	dev_dbg(dev, "task period: %#.4x (%d)\n", chip->task_period,
 		chip->task_period);
+
+	/*
+	 * The gauge drops to 0% at once when a short load pulls the voltage
+	 * below the empty voltage, 3.35 V by default, and stays there until
+	 * 3.92 V. Leave it to max77705_get_soc() to find an empty battery.
+	 */
+	if (chip->is_max77705 && chip->enable_current_sense) {
+		ret = regmap_write(chip->regmap, MAX17047_V_empty,
+				   MAX77705_VEMPTY_UNUSED);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to set the empty voltage\n");
+	}
 
 	chip->battery = devm_power_supply_register(dev, max17042_desc,
 						   &psy_cfg);
