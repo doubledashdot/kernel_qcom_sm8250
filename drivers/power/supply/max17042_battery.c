@@ -385,6 +385,13 @@ static int max17042_get_property(struct power_supply *psy,
 		val->intval = data >> 8;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		/* DesignCap is a model parameter there, not the rated capacity */
+		if (chip->is_max77705 && psy->battery_info &&
+		    psy->battery_info->charge_full_design_uah > 0) {
+			val->intval = psy->battery_info->charge_full_design_uah;
+			break;
+		}
+
 		ret = regmap_read(map, MAX17042_DesignCap, &data);
 		if (ret < 0)
 			return ret;
