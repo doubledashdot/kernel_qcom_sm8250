@@ -105,6 +105,19 @@
 #define ZINITIX_WRITE_FLASH			0x01d1
 #define ZINITIX_READ_FLASH			0x01d2
 
+/*
+ * Settings of the gesture detection in low power mode, ZT generation only.
+ * They are in a memory of their own, behind one register.
+ */
+#define ZINITIX_SPONGE_WRITE			0xa403
+#define ZINITIX_SPONGE_SYNC_CMD			0xa404
+#define ZINITIX_SPONGE_LP_FEATURES		0x0000
+#define ZINITIX_LP_FINGERPRINT			BIT(4)
+#define ZINITIX_LP_DOUBLE_TAP			BIT(5)
+#define ZINITIX_SPONGE_FINGERPRINT_MODE		0x0014
+#define ZINITIX_FINGERPRINT_FAST		BIT(0)
+#define ZINITIX_SPONGE_FINGERPRINT_AREA		0x004b
+
 #define ZINITIX_INTERNAL_FLAG_02		0x011e
 #define ZINITIX_INTERNAL_FLAG_03		0x011f
 
@@ -156,6 +169,14 @@
 
 /* ZINITIX_ZT_EVENT_ID values */
 #define ZINITIX_ZT_EID_COORD			0
+#define ZINITIX_ZT_EID_GESTURE			2
+
+/* ZINITIX_ZT_EVENT_TID value of a gesture, and its kind in the next byte */
+#define ZINITIX_ZT_GESTURE_DOUBLE_TAP		1
+#define ZINITIX_ZT_DOUBLE_TAP_WAKEUP		1
+#define ZINITIX_ZT_GESTURE_FINGERPRINT		3
+#define ZINITIX_ZT_FINGERPRINT_LONG_PRESS	0
+#define ZINITIX_ZT_FINGERPRINT_PRESS		1
 
 /* ZINITIX_ZT_EVENT_STATUS values */
 #define ZINITIX_ZT_TOUCH_NONE			0
@@ -170,8 +191,8 @@
 #define ZINITIX_ZT_PROXIMITY_NONE		0
 #define ZINITIX_ZT_PROXIMITY_FAR		5
 
-/* Time for user space to take over a proximity event */
-#define ZINITIX_PROXIMITY_WAKEUP_MS		500
+/* Time for user space to take over a proximity event or a gesture */
+#define ZINITIX_WAKEUP_MS			500
 
 #define ZINITIX_ZT_MAX_FINGER_NUM		10
 
@@ -309,6 +330,16 @@ struct bt541_ts_data {
 	bool prox_near;
 	bool low_power;
 	bool irq_suspended;
+
+	/* Gestures while the panel is off, ZT generation only */
+	bool double_tap;
+	u16 lp_features;
+
+	/* Finger on the fingerprint reader below the panel */
+	struct iio_dev *fp_dev;
+	u16 fp_area[4];		/* left, top, right, bottom */
+	bool fp_enabled;
+	bool fp_down;
 };
 
 static int zinitix_read_data(struct bt541_ts_data *bt541,
@@ -356,6 +387,55 @@ static int zinitix_write_cmd(struct i2c_client *client, u16 reg)
 		return ret < 0 ? ret : -EIO;
 
 	return 0;
+}
+
+static int zinitix_write_sponge(struct i2c_client *client, u16 offset,
+				const u16 *values, unsigned int count)
+{
+	__le16 packet[7];
+	unsigned int i;
+	int ret, len;
+
+	if (WARN_ON(count > ARRAY_SIZE(packet) - 3))
+		return -EINVAL;
+
+	packet[0] = cpu_to_le16(ZINITIX_SPONGE_WRITE);
+	packet[1] = cpu_to_le16(offset);
+	packet[2] = cpu_to_le16(count * sizeof(*values));
+	for (i = 0; i < count; i++)
+		packet[3 + i] = cpu_to_le16(values[i]);
+
+	len = (3 + count) * sizeof(*packet);
+	ret = i2c_master_send(client, (u8 *)packet, len);
+	if (ret != len)
+		return ret < 0 ? ret : -EIO;
+
+	return zinitix_write_cmd(client, ZINITIX_SPONGE_SYNC_CMD);
+}
+
+static int zinitix_write_lp_features(struct bt541_ts_data *bt541, u16 features)
+{
+	static const u16 fp_mode = ZINITIX_FINGERPRINT_FAST;
+	struct i2c_client *client = bt541->client;
+	int error;
+
+	if (features & ZINITIX_LP_FINGERPRINT) {
+		error = zinitix_write_sponge(client,
+					     ZINITIX_SPONGE_FINGERPRINT_MODE,
+					     &fp_mode, 1);
+		if (error)
+			return error;
+
+		error = zinitix_write_sponge(client,
+					     ZINITIX_SPONGE_FINGERPRINT_AREA,
+					     bt541->fp_area,
+					     ARRAY_SIZE(bt541->fp_area));
+		if (error)
+			return error;
+	}
+
+	return zinitix_write_sponge(client, ZINITIX_SPONGE_LP_FEATURES,
+				    &features, 1);
 }
 
 static u16 zinitix_get_u16_reg(struct bt541_ts_data *bt541, u16 vreg)
@@ -703,13 +783,66 @@ static int zinitix_report_proximity(struct bt541_ts_data *bt541, bool touched)
 
 	bt541->prox_near = near;
 	dir = near ? IIO_EV_DIR_RISING : IIO_EV_DIR_FALLING;
-	pm_wakeup_event(&bt541->client->dev, ZINITIX_PROXIMITY_WAKEUP_MS);
+	pm_wakeup_event(&bt541->client->dev, ZINITIX_WAKEUP_MS);
 	iio_push_event(bt541->prox_dev,
 		       IIO_UNMOD_EVENT_CODE(IIO_PROXIMITY, 0,
 					    IIO_EV_TYPE_THRESH, dir),
 		       iio_get_time_ns(bt541->prox_dev));
 
 	return 0;
+}
+
+static void zinitix_report_double_tap(struct bt541_ts_data *bt541)
+{
+	struct input_dev *input_dev = bt541->input_dev;
+
+	if (!bt541->double_tap)
+		return;
+
+	pm_wakeup_event(&bt541->client->dev, ZINITIX_WAKEUP_MS);
+	input_report_key(input_dev, KEY_WAKEUP, 1);
+	input_sync(input_dev);
+	input_report_key(input_dev, KEY_WAKEUP, 0);
+	input_sync(input_dev);
+}
+
+static void zinitix_report_fingerprint(struct bt541_ts_data *bt541, bool down)
+{
+	enum iio_event_direction dir = down ? IIO_EV_DIR_RISING :
+						  IIO_EV_DIR_FALLING;
+
+	if (!bt541->fp_enabled || down == bt541->fp_down)
+		return;
+
+	bt541->fp_down = down;
+	pm_wakeup_event(&bt541->client->dev, ZINITIX_WAKEUP_MS);
+	iio_push_event(bt541->fp_dev,
+		       IIO_UNMOD_EVENT_CODE(IIO_PROXIMITY, 0,
+					    IIO_EV_TYPE_THRESH, dir),
+		       iio_get_time_ns(bt541->fp_dev));
+}
+
+/* The byte after the status says what kind of this gesture it is. */
+static void zinitix_report_gesture(struct bt541_ts_data *bt541,
+				   const struct zinitix_zt_event *event)
+{
+	dev_dbg(&bt541->client->dev, "gesture %16ph\n", event);
+
+	if (!bt541->low_power)
+		return;
+
+	switch (FIELD_GET(ZINITIX_ZT_EVENT_TID, event->status)) {
+	case ZINITIX_ZT_GESTURE_DOUBLE_TAP:
+		if (event->x_hi == ZINITIX_ZT_DOUBLE_TAP_WAKEUP)
+			zinitix_report_double_tap(bt541);
+		break;
+	case ZINITIX_ZT_GESTURE_FINGERPRINT:
+		/* The other kinds are the release, and a finger that left. */
+		zinitix_report_fingerprint(bt541,
+			event->x_hi == ZINITIX_ZT_FINGERPRINT_LONG_PRESS ||
+			event->x_hi == ZINITIX_ZT_FINGERPRINT_PRESS);
+		break;
+	}
 }
 
 /*
@@ -729,10 +862,15 @@ static int zinitix_read_zt_events(struct bt541_ts_data *bt541)
 	if (error)
 		return error;
 
-	/* Gesture and status events carry no coordinates. */
-	if (FIELD_GET(ZINITIX_ZT_EVENT_ID, events[0].status) !=
-	    ZINITIX_ZT_EID_COORD)
+	switch (FIELD_GET(ZINITIX_ZT_EVENT_ID, events[0].status)) {
+	case ZINITIX_ZT_EID_COORD:
+		break;
+	case ZINITIX_ZT_EID_GESTURE:
+		zinitix_report_gesture(bt541, &events[0]);
 		return 0;
+	default:
+		return 0;
+	}
 
 	left = min_t(unsigned int,
 		     FIELD_GET(ZINITIX_ZT_EVENTS_LEFT, events[0].left),
@@ -869,6 +1007,7 @@ static int zinitix_start(struct bt541_ts_data *bt541)
 
 	bt541->powered = true;
 	bt541->prox_mode = 0;
+	bt541->lp_features = 0;
 	enable_irq(bt541->client->irq);
 
 	return 0;
@@ -907,12 +1046,14 @@ static int zinitix_stop(struct bt541_ts_data *bt541)
 
 /*
  * Switch the ear detection of the ZT generation, and the low power mode in
- * which the controller does nothing else. Ear detection uses the less
- * sensitive mutual capacitance in low power mode, as Samsung does.
+ * which the controller only does that and looks for gestures. Ear detection
+ * uses the less sensitive mutual capacitance in low power mode, as Samsung
+ * does.
  */
 static int zinitix_set_mode(struct bt541_ts_data *bt541, bool low_power)
 {
 	struct i2c_client *client = bt541->client;
+	u16 lp_features = 0;
 	u16 prox_mode = 0;
 	int error = 0;
 
@@ -920,7 +1061,18 @@ static int zinitix_set_mode(struct bt541_ts_data *bt541, bool low_power)
 		prox_mode = low_power ? ZINITIX_OPTIONAL_EAR_DETECT_MUTUAL :
 					ZINITIX_OPTIONAL_EAR_DETECT;
 
-	if (prox_mode == bt541->prox_mode && low_power == bt541->low_power)
+	/* The gestures matter in low power mode only. */
+	if (!low_power) {
+		lp_features = bt541->lp_features;
+	} else {
+		if (bt541->double_tap)
+			lp_features |= ZINITIX_LP_DOUBLE_TAP;
+		if (bt541->fp_enabled)
+			lp_features |= ZINITIX_LP_FINGERPRINT;
+	}
+
+	if (prox_mode == bt541->prox_mode && low_power == bt541->low_power &&
+	    lp_features == bt541->lp_features)
 		return 0;
 
 	/* A write between the two transfers of a read would break the read. */
@@ -931,6 +1083,8 @@ static int zinitix_set_mode(struct bt541_ts_data *bt541, bool low_power)
 	if (!error)
 		error = zinitix_write_u16(client, ZINITIX_OPTIONAL_SETTING,
 					  prox_mode);
+	if (!error && lp_features != bt541->lp_features)
+		error = zinitix_write_lp_features(bt541, lp_features);
 	if (!error && low_power && !bt541->low_power)
 		error = zinitix_write_cmd(client, ZINITIX_SLEEP_CMD);
 	if (error) {
@@ -939,8 +1093,10 @@ static int zinitix_set_mode(struct bt541_ts_data *bt541, bool low_power)
 	}
 
 	bt541->prox_mode = prox_mode;
+	bt541->lp_features = lp_features;
 	if (low_power != bt541->low_power) {
 		bt541->low_power = low_power;
+		bt541->fp_down = false;
 		if (low_power) {
 			zinitix_release_all_fingers(bt541);
 			enable_irq_wake(client->irq);
@@ -955,16 +1111,17 @@ out:
 }
 
 /*
- * The controller is needed for touch input while the panel is on, and for the
- * proximity detection at any time. Called with the mutex of the input device
- * held.
+ * The controller is needed for touch input while the panel is on, for gestures
+ * while it is off, and for the proximity detection at any time. Called with
+ * the mutex of the input device held.
  */
 static int zinitix_update_power(struct bt541_ts_data *bt541)
 {
 	bool touch = bt541->opened && !bt541->panel_off;
 	int error;
 
-	if (!touch && !bt541->prox_enabled)
+	if (!touch && !bt541->prox_enabled && !bt541->fp_enabled &&
+	    !(bt541->opened && bt541->double_tap))
 		return zinitix_stop(bt541);
 
 	error = zinitix_start(bt541);
@@ -1031,6 +1188,9 @@ static int zinitix_init_input_dev(struct bt541_ts_data *bt541)
 			input_set_capability(input_dev, EV_KEY, bt541->keycodes[i]);
 	}
 
+	if (bt541->chip->zt_events)
+		input_set_capability(input_dev, EV_KEY, KEY_WAKEUP);
+
 	input_set_capability(input_dev, EV_ABS, ABS_MT_POSITION_X);
 	input_set_capability(input_dev, EV_ABS, ABS_MT_POSITION_Y);
 	input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR, 0, 255, 0, 0);
@@ -1074,9 +1234,9 @@ static const struct iio_chan_spec zinitix_prox_channel = {
 	.num_event_specs = 1,
 };
 
-static struct bt541_ts_data *zinitix_from_prox_dev(struct iio_dev *prox_dev)
+static struct bt541_ts_data *zinitix_from_iio_dev(struct iio_dev *iio_dev)
 {
-	return *(struct bt541_ts_data **)iio_priv(prox_dev);
+	return *(struct bt541_ts_data **)iio_priv(iio_dev);
 }
 
 /* 1 for near, 0 for far. There is no value while the detection is off. */
@@ -1084,7 +1244,7 @@ static int zinitix_prox_read_raw(struct iio_dev *prox_dev,
 				 const struct iio_chan_spec *chan,
 				 int *val, int *val2, long mask)
 {
-	struct bt541_ts_data *bt541 = zinitix_from_prox_dev(prox_dev);
+	struct bt541_ts_data *bt541 = zinitix_from_iio_dev(prox_dev);
 
 	if (mask != IIO_CHAN_INFO_RAW)
 		return -EINVAL;
@@ -1102,7 +1262,7 @@ static int zinitix_prox_read_event_config(struct iio_dev *prox_dev,
 					  enum iio_event_type type,
 					  enum iio_event_direction dir)
 {
-	return zinitix_from_prox_dev(prox_dev)->prox_enabled;
+	return zinitix_from_iio_dev(prox_dev)->prox_enabled;
 }
 
 static int zinitix_set_prox_enabled(struct bt541_ts_data *bt541, bool enabled)
@@ -1130,7 +1290,7 @@ static int zinitix_prox_write_event_config(struct iio_dev *prox_dev,
 					   enum iio_event_direction dir,
 					   bool state)
 {
-	return zinitix_set_prox_enabled(zinitix_from_prox_dev(prox_dev), state);
+	return zinitix_set_prox_enabled(zinitix_from_iio_dev(prox_dev), state);
 }
 
 static const struct iio_info zinitix_prox_info = {
@@ -1178,6 +1338,172 @@ static int zinitix_init_proximity(struct bt541_ts_data *bt541)
 
 	return devm_iio_device_register(dev, prox_dev);
 }
+
+/* 1 while a finger is on the reader. Only detected while the panel is off. */
+static int zinitix_fp_read_raw(struct iio_dev *fp_dev,
+			       const struct iio_chan_spec *chan,
+			       int *val, int *val2, long mask)
+{
+	struct bt541_ts_data *bt541 = zinitix_from_iio_dev(fp_dev);
+
+	if (mask != IIO_CHAN_INFO_RAW)
+		return -EINVAL;
+
+	guard(mutex)(&bt541->input_dev->mutex);
+	if (!bt541->fp_enabled)
+		return -ENODATA;
+
+	*val = bt541->fp_down;
+	return IIO_VAL_INT;
+}
+
+static int zinitix_fp_read_event_config(struct iio_dev *fp_dev,
+					const struct iio_chan_spec *chan,
+					enum iio_event_type type,
+					enum iio_event_direction dir)
+{
+	return zinitix_from_iio_dev(fp_dev)->fp_enabled;
+}
+
+static int zinitix_set_fp_enabled(struct bt541_ts_data *bt541, bool enabled)
+{
+	int error;
+
+	guard(mutex)(&bt541->input_dev->mutex);
+	if (enabled == bt541->fp_enabled)
+		return 0;
+
+	bt541->fp_down = false;
+	bt541->fp_enabled = enabled;
+	error = zinitix_update_power(bt541);
+	if (error && enabled) {
+		bt541->fp_enabled = false;
+		zinitix_update_power(bt541);
+	}
+
+	return error;
+}
+
+static int zinitix_fp_write_event_config(struct iio_dev *fp_dev,
+					 const struct iio_chan_spec *chan,
+					 enum iio_event_type type,
+					 enum iio_event_direction dir,
+					 bool state)
+{
+	return zinitix_set_fp_enabled(zinitix_from_iio_dev(fp_dev), state);
+}
+
+static const struct iio_info zinitix_fp_info = {
+	.read_raw = zinitix_fp_read_raw,
+	.read_event_config = zinitix_fp_read_event_config,
+	.write_event_config = zinitix_fp_write_event_config,
+};
+
+static void zinitix_fp_disable(void *data)
+{
+	zinitix_set_fp_enabled(data, false);
+}
+
+/*
+ * A fingerprint reader below the panel cannot see a finger by itself while the
+ * panel is off. The touch controller can, when it knows where the reader is.
+ */
+static int zinitix_init_fingerprint(struct bt541_ts_data *bt541)
+{
+	struct device *dev = &bt541->client->dev;
+	struct iio_dev *fp_dev;
+	u32 area[4];
+	int error;
+
+	if (!device_property_present(dev, "samsung,fingerprint-area"))
+		return 0;
+
+	error = device_property_read_u32_array(dev, "samsung,fingerprint-area",
+					       area, ARRAY_SIZE(area));
+	if (error)
+		return error;
+
+	bt541->fp_area[0] = area[0];
+	bt541->fp_area[1] = area[1];
+	bt541->fp_area[2] = area[0] + area[2];
+	bt541->fp_area[3] = area[1] + area[3];
+
+	fp_dev = devm_iio_device_alloc(dev, sizeof(bt541));
+	if (!fp_dev)
+		return -ENOMEM;
+
+	*(struct bt541_ts_data **)iio_priv(fp_dev) = bt541;
+	bt541->fp_dev = fp_dev;
+
+	fp_dev->name = bt541->client->name;
+	fp_dev->label = "proximity-fingerprint";
+	fp_dev->info = &zinitix_fp_info;
+	fp_dev->channels = &zinitix_prox_channel;
+	fp_dev->num_channels = 1;
+	fp_dev->modes = INDIO_DIRECT_MODE;
+
+	/* Runs after the IIO device is gone. */
+	error = devm_add_action(dev, zinitix_fp_disable, bt541);
+	if (error)
+		return error;
+
+	return devm_iio_device_register(dev, fp_dev);
+}
+
+static ssize_t double_tap_wakeup_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct bt541_ts_data *bt541 = i2c_get_clientdata(to_i2c_client(dev));
+
+	return sysfs_emit(buf, "%d\n", bt541->double_tap);
+}
+
+static ssize_t double_tap_wakeup_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct bt541_ts_data *bt541 = i2c_get_clientdata(to_i2c_client(dev));
+	bool enable;
+	int error;
+
+	error = kstrtobool(buf, &enable);
+	if (error)
+		return error;
+
+	guard(mutex)(&bt541->input_dev->mutex);
+	if (enable == bt541->double_tap)
+		return count;
+
+	bt541->double_tap = enable;
+	error = zinitix_update_power(bt541);
+	if (error && enable) {
+		bt541->double_tap = false;
+		zinitix_update_power(bt541);
+	}
+
+	return error ?: count;
+}
+static DEVICE_ATTR_RW(double_tap_wakeup);
+
+static struct attribute *zinitix_attrs[] = {
+	&dev_attr_double_tap_wakeup.attr,
+	NULL
+};
+
+static umode_t zinitix_attr_is_visible(struct kobject *kobj,
+				       struct attribute *attr, int n)
+{
+	struct i2c_client *client = to_i2c_client(kobj_to_dev(kobj));
+	struct bt541_ts_data *bt541 = i2c_get_clientdata(client);
+
+	return bt541->chip->zt_events ? attr->mode : 0;
+}
+
+static const struct attribute_group zinitix_group = {
+	.attrs = zinitix_attrs,
+	.is_visible = zinitix_attr_is_visible,
+};
+__ATTRIBUTE_GROUPS(zinitix);
 
 static void zinitix_resume_work(struct work_struct *work)
 {
@@ -1324,6 +1650,14 @@ static int zinitix_ts_probe(struct i2c_client *client)
 				error);
 			return error;
 		}
+
+		error = zinitix_init_fingerprint(bt541);
+		if (error) {
+			dev_err(&client->dev,
+				"Failed to set up the fingerprint area: %d\n",
+				error);
+			return error;
+		}
 	}
 
 	if (drm_is_panel_follower(&client->dev)) {
@@ -1398,6 +1732,7 @@ static struct i2c_driver zinitix_ts_driver = {
 	.remove = zinitix_ts_remove,
 	.driver = {
 		.name = "Zinitix-TS",
+		.dev_groups = zinitix_groups,
 		.pm = pm_sleep_ptr(&zinitix_pm_ops),
 		.of_match_table = of_match_ptr(zinitix_of_match),
 	},
