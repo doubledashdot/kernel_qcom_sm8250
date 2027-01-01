@@ -400,9 +400,10 @@ static void qcom_pcie_perst_deassert(struct qcom_pcie *pcie)
 }
 
 /*
- * A warm AP reboot can leave the external modem in Polling even after
- * PERST#. Only retry before enumeration, never on resume or recovery of
- * a live endpoint. The normal DesignWare link wait follows this retry.
+ * A warm AP reboot or a crash of the modem can leave it in Polling even
+ * after PERST#. Only use this before enumeration or once the link is
+ * lost, never on resume of a live endpoint. The normal DesignWare link
+ * wait follows this retry.
  */
 static void qcom_pcie_retry_modem(struct qcom_pcie *pcie)
 {
@@ -413,7 +414,7 @@ static void qcom_pcie_retry_modem(struct qcom_pcie *pcie)
 	bool up;
 	int ret;
 
-	if (!pcie->modem_reset || pci->pp.bridge->bus || !pcie->cfg->ops->ltssm_enable)
+	if (!pcie->modem_reset || !pcie->cfg->ops->ltssm_enable)
 		return;
 
 	ret = read_poll_timeout(dw_pcie_link_up, up, up, 10000, 1000000, false, pci);
@@ -464,7 +465,8 @@ static int qcom_pcie_start_link(struct dw_pcie *pci)
 	if (pcie->cfg->ops->ltssm_enable)
 		pcie->cfg->ops->ltssm_enable(pcie);
 
-	qcom_pcie_retry_modem(pcie);
+	if (!pci->pp.bridge->bus)
+		qcom_pcie_retry_modem(pcie);
 
 	return 0;
 }
@@ -2041,6 +2043,7 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 		return ret;
 
 	qcom_pcie_start_link(pci);
+	qcom_pcie_retry_modem(pcie);
 
 	ret = dw_pcie_wait_for_link(pci);
 	/* This linkdown might have been a hot-unplug */
