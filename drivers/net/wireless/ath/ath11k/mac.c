@@ -3107,6 +3107,30 @@ static bool ath11k_mac_vif_recalc_sta_he_txbf(struct ath11k *ar,
 	return true;
 }
 
+/* In system sleep the firmware can skip DTIM beacons by itself, which saves
+ * power. The access point keeps the frames until then.
+ */
+static void ath11k_mac_set_wow_dtim(struct ath11k_vif *arvif)
+{
+	struct ath11k *ar = arvif->ar;
+	int ret;
+
+	if (!test_bit(WMI_TLV_SERVICE_LISTEN_INTERVAL_OFFLOAD_SUPPORT,
+		      ar->ab->wmi_ab.svc_map))
+		return;
+
+	ret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
+					    WMI_VDEV_PARAM_MAX_LI_OF_MODDTIM,
+					    ATH11K_WOW_MAX_LISTEN_INTERVAL);
+	if (!ret)
+		ret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
+						    WMI_VDEV_PARAM_MODDTIM_CNT,
+						    ATH11K_WOW_DTIM_COUNT);
+	if (ret)
+		ath11k_warn(ar->ab, "failed to set vdev %d wow dtim count: %d\n",
+			    arvif->vdev_id, ret);
+}
+
 static void ath11k_bss_assoc(struct ieee80211_hw *hw,
 			     struct ieee80211_vif *vif,
 			     struct ieee80211_bss_conf *bss_conf)
@@ -3221,6 +3245,8 @@ static void ath11k_bss_assoc(struct ieee80211_hw *hw,
 	if (ret)
 		ath11k_warn(ar->ab, "failed to set vdev %d dtim policy: %d\n",
 			    arvif->vdev_id, ret);
+
+	ath11k_mac_set_wow_dtim(arvif);
 
 	ath11k_mac_11d_scan_stop_all(ar->ab);
 }

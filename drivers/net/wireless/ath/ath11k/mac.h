@@ -30,6 +30,10 @@ struct ath11k_generic_iter {
 #define ATH11K_KEEPALIVE_MAX_IDLE		3895
 #define ATH11K_KEEPALIVE_MAX_UNRESPONSIVE	3900
 
+/* Listen interval in system sleep: every third DTIM beacon, up to 500 TU */
+#define ATH11K_WOW_DTIM_COUNT			3
+#define ATH11K_WOW_MAX_LISTEN_INTERVAL		5
+
 #define WMI_HOST_RC_DS_FLAG			0x01
 #define WMI_HOST_RC_CW40_FLAG			0x02
 #define WMI_HOST_RC_SGI_FLAG			0x04
