@@ -268,18 +268,27 @@ static int max77705_get_charge_type(struct max77705_charger_data *chg, int *val)
 	return 0;
 }
 
+/* If the chip cannot be read, assume that there is a charger */
+static bool max77705_is_powered(struct max77705_charger_data *chg)
+{
+	unsigned int inputs;
+
+	if (max77705_get_inputs(chg, &inputs))
+		return true;
+	if (max77705_is_source(chg))
+		inputs &= ~MAX77705_CHGIN_OK;
+
+	return inputs;
+}
+
 static int max77705_get_status(struct max77705_charger_data *chg, int *val)
 {
 	struct regmap *regmap = chg->regmap;
-	unsigned int reg_data, chg_en, inputs, mode = MAX77705_CHG_MASK;
+	unsigned int reg_data, chg_en, mode = MAX77705_CHG_MASK;
 
-	if (!max77705_get_inputs(chg, &inputs)) {
-		if (max77705_is_source(chg))
-			inputs &= ~MAX77705_CHGIN_OK;
-		if (!inputs) {
-			*val = POWER_SUPPLY_STATUS_DISCHARGING;
-			return 0;
-		}
+	if (!max77705_is_powered(chg)) {
+		*val = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
 	}
 
 	regmap_field_read(chg->rfield[MAX77705_CHG_EN], &chg_en);
@@ -668,6 +677,7 @@ static void max77705_temp_work(struct work_struct *work)
 		container_of(work, struct max77705_charger_data, temp_work.work);
 	int status = POWER_SUPPLY_STATUS_UNKNOWN;
 	int temp, ret;
+	bool powered;
 
 	ret = iio_read_channel_processed(chg->batt_temp, &temp);
 	if (ret < 0)
@@ -676,15 +686,19 @@ static void max77705_temp_work(struct work_struct *work)
 	else
 		max77705_check_temp(chg, temp);
 
-	/* This work does not run in suspend, so stay awake while charging */
+	/*
+	 * This work does not run in suspend, so stay awake while charging. The
+	 * status is no sign of a charger: it can be DISCHARGING for a moment
+	 * when charging starts again.
+	 */
+	powered = max77705_is_powered(chg);
 	max77705_get_status(chg, &status);
-	if (status == POWER_SUPPLY_STATUS_DISCHARGING ||
-	    status == POWER_SUPPLY_STATUS_FULL)
+	if (!powered || status == POWER_SUPPLY_STATUS_FULL)
 		pm_relax(chg->dev);
 	else
 		pm_stay_awake(chg->dev);
 
-	if (status != POWER_SUPPLY_STATUS_DISCHARGING ||
+	if (powered ||
 	    chg->temp_health != POWER_SUPPLY_HEALTH_GOOD || chg->temp_recheck)
 		queue_delayed_work(chg->wqueue, &chg->temp_work,
 				   msecs_to_jiffies(chg->temp_recheck ?
