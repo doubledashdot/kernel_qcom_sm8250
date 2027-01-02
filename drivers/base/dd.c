@@ -328,8 +328,20 @@ static void deferred_probe_timeout_work_func(struct work_struct *work)
 }
 static DECLARE_DELAYED_WORK(deferred_probe_timeout_work, deferred_probe_timeout_work_func);
 
+/* Driver registrations can extend the timeout up to this many times its length */
+#define DEFERRED_PROBE_TIMEOUT_MAX_FACTOR	6
+
+static unsigned long deferred_probe_extend_end;
+
 void deferred_probe_extend_timeout(void)
 {
+	/*
+	 * A driver that registers again and again, such as a USB gadget without
+	 * a controller, must not hold back sync_state() forever.
+	 */
+	if (time_after(jiffies, READ_ONCE(deferred_probe_extend_end)))
+		return;
+
 	/*
 	 * If the work hasn't been queued yet or if the work expired, don't
 	 * start a new one.
@@ -370,6 +382,9 @@ static int deferred_probe_initcall(void)
 	flush_work(&deferred_probe_work);
 
 	if (driver_deferred_probe_timeout > 0) {
+		WRITE_ONCE(deferred_probe_extend_end, jiffies +
+			   DEFERRED_PROBE_TIMEOUT_MAX_FACTOR *
+			   secs_to_jiffies(driver_deferred_probe_timeout));
 		schedule_delayed_work(&deferred_probe_timeout_work,
 			driver_deferred_probe_timeout * HZ);
 	}
