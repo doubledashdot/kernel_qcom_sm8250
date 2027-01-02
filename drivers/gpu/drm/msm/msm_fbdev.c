@@ -22,6 +22,11 @@ static bool fbdev = true;
 MODULE_PARM_DESC(fbdev, "Enable fbdev compat layer");
 module_param(fbdev, bool, 0600);
 
+bool msm_fbdev_enabled(void)
+{
+	return fbdev;
+}
+
 /*
  * fbdev funcs, to implement legacy fbdev interface on top of drm driver
  */
