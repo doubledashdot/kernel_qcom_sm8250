@@ -667,7 +667,7 @@ static void max77705_chgin_isr_work(struct work_struct *work)
 					      REGULATOR_EVENT_FORCE_DISABLE, NULL);
 
 	if (chg->batt_temp)
-		mod_delayed_work(chg->wqueue, &chg->temp_work, 0);
+		mod_delayed_work(system_freezable_wq, &chg->temp_work, 0);
 
 	power_supply_changed(chg->psy_chg);
 }
@@ -829,7 +829,7 @@ static void max77705_temp_work(struct work_struct *work)
 	if (powered ||
 	    chg->temp.health != POWER_SUPPLY_HEALTH_GOOD || chg->temp.usb_hot ||
 	    chg->temp_recheck)
-		queue_delayed_work(chg->wqueue, &chg->temp_work,
+		queue_delayed_work(system_freezable_wq, &chg->temp_work,
 				   msecs_to_jiffies(chg->temp_recheck ?
 						    TEMP_RECHECK_MS : TEMP_POLL_MS));
 }
@@ -1311,7 +1311,7 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 
 	queue_delayed_work(chg->wqueue, &chg->wcin_work, 0);
 	if (chg->batt_temp)
-		queue_delayed_work(chg->wqueue, &chg->temp_work, 0);
+		queue_delayed_work(system_freezable_wq, &chg->temp_work, 0);
 
 	ret = devm_request_threaded_irq(dev, regmap_irq_get_virq(irq_data, MAX77705_AICL_I),
 					NULL, max77705_aicl_irq,
