@@ -2163,8 +2163,20 @@ static int __maybe_unused mhi_pci_suspend_late(struct device *dev)
 	 * Revalidate it on every pass before the parent's suspend_late.
 	 * The resume worker stays frozen throughout device suspend.
 	 */
-	if (mhi_pci_can_poweroff(mhi_pdev))
+	if (mhi_pci_can_poweroff(mhi_pdev)) {
 		qcom_pcie_m3_arm(to_pci_dev(dev));
+		return 0;
+	}
+
+	/*
+	 * Packets queued since M3 only leave after a resume. Sleeping with
+	 * them would keep the link up, and it is lost once CX collapses.
+	 */
+	if (mhi_pdev->owns_no_d3 && !cntrl->no_m3 &&
+	    !READ_ONCE(mhi_pdev->fast_suspend) &&
+	    test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
+	    (atomic_read(&cntrl->dev_wake) || atomic_read(&cntrl->pending_pkts)))
+		return -EBUSY;
 
 	return 0;
 }
