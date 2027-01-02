@@ -337,7 +337,7 @@ struct qcom_pcie {
 	bool modem_reset;
 	struct pci_dev *drv_ep;
 	struct pci_dev *m3_ep;
-	bool m3_failed;
+	unsigned int m3_failures;
 	u32 m3_irq_mask;
 	enum pci_bus_speed drv_speed;
 	u16 drv_tls;
@@ -2767,6 +2767,13 @@ bool qcom_pcie_drv_arm(struct pci_dev *pdev)
 }
 EXPORT_SYMBOL_GPL(qcom_pcie_drv_arm);
 
+/*
+ * The modem can crash while its link is off and recovers after a restart.
+ * Holding the link up from then on would keep the whole SoC out of deep sleep,
+ * so only give up when this keeps failing.
+ */
+#define QCOM_PCIE_M3_MAX_FAILURES	3
+
 static bool r8q_m3_poweroff = true;
 module_param(r8q_m3_poweroff, bool, 0600);
 MODULE_PARM_DESC(r8q_m3_poweroff, "Power down PCIe2 after SDX55 M3 on r8q");
@@ -2786,7 +2793,8 @@ void qcom_pcie_m3_arm(struct pci_dev *pdev)
 
 	pcie = qcom_pcie_drv_host(pdev);
 	if (pcie && pcie->cfg == &cfg_1_9_0 && pcie->global_irq &&
-	    !pcie->drv_ep && !pcie->drv_failed && !pcie->m3_failed && !pcie->cx_held)
+	    !pcie->drv_ep && !pcie->drv_failed && !pcie->cx_held &&
+	    pcie->m3_failures < QCOM_PCIE_M3_MAX_FAILURES)
 		pcie->m3_ep = pdev;
 }
 EXPORT_SYMBOL_GPL(qcom_pcie_m3_arm);
@@ -2966,7 +2974,7 @@ static int qcom_pcie_suspend_late(struct device *dev)
 		    !pci_device_is_present(ep) || ep->current_state != PCI_D0 ||
 		    port->current_state != PCI_D0 ||
 		    !pci_wait_for_pending_transaction(ep)) {
-			pcie->m3_failed = true;
+			pcie->m3_failures++;
 			return -EBUSY;
 		}
 
@@ -2975,7 +2983,7 @@ static int qcom_pcie_suspend_late(struct device *dev)
 		if (!ret)
 			ret = pci_save_state(port);
 		if (ret)
-			pcie->m3_failed = true;
+			pcie->m3_failures++;
 		return ret;
 	}
 
@@ -3143,13 +3151,13 @@ static int qcom_pcie_m3_poweroff(struct qcom_pcie *pcie)
 	if (!qcom_pcie_link_up(pci) ||
 	    (readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_ALL_LINK_DOWN) ||
 	    !ep->state_saved || ep->current_state != PCI_D0) {
-		pcie->m3_failed = true;
+		pcie->m3_failures++;
 		return -EBUSY;
 	}
 
 	/* A stale L23 indication cannot acknowledge a new request. */
 	if (readl(pcie->parf + PARF_PM_STTS) & PARF_PM_STTS_L23_READY) {
-		pcie->m3_failed = true;
+		pcie->m3_failures++;
 		return -EIO;
 	}
 
@@ -3215,7 +3223,7 @@ rollback:
 	/* No resume_noirq callback follows a failed suspend_noirq. */
 	restore = qcom_pcie_m3_restore_ep(ep);
 	if (restore || ret != -EBUSY)
-		pcie->m3_failed = true;
+		pcie->m3_failures++;
 	if (restore)
 		dev_err(pci->dev, "SDX55 D0 rollback failed: %d\n", restore);
 	return restore ?: ret;
@@ -3409,10 +3417,11 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 			ret = qcom_pcie_m3_restore(pcie);
 			pcie->pci->config_wait_ms = 0;
 			if (ret) {
-				pcie->m3_failed = true;
+				pcie->m3_failures++;
 				dev_err(dev, "SDX55 link restore failed: %d\n", ret);
 				return ret;
 			}
+			pcie->m3_failures = 0;
 		} else {
 			/* Empty slots may report -ENODEV or -EIO. */
 			ret = dw_pcie_resume_noirq(pcie->pci);
